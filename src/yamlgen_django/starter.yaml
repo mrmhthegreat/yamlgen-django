@@ -1,0 +1,80 @@
+# starter m.yaml - written by `yamlgen-django init`
+# Prune to your needs, then:  yamlgen-django gen --config m.yaml
+# Full option documentation: see the yamlgen-django README / master m.yaml.
+
+project:
+  name: mysite
+  dir: backend
+  description: "My API"
+
+database:
+  engine: postgresql   # or: sqlite (local dev)
+
+api:
+  pagination: {enabled: true, page_size: 20}
+  throttling: {enabled: false, anon: 100/day, user: 1000/day}
+
+auth:
+  enabled: true
+  user_model: User
+  login_by: email
+  registration: {enabled: true}
+  email_verification: mandatory
+  groups: [admin, viewer]
+  jwt: {access_token_minutes: 30, refresh_token_days: 7, rotate_refresh: true, blacklist: true}
+  # social:
+  #   google: {client_id_env: GOOGLE_CLIENT_ID, secret_env: GOOGLE_CLIENT_SECRET}
+
+background_jobs:
+  enabled: false
+  # tasks:
+  #   - name: cleanup
+  #     app: core
+  # jobs:
+  #   - name: hourly-cleanup
+  #     task: apps.core.tasks.cleanup
+  #     schedule: "0 * * * *"
+
+models:
+  - name: User
+    app: accounts
+    fields:
+      - {name: name, type: string, max_length: 150}
+      - {name: phone, type: phone_number, nullable: true}
+      - {name: role, type: enum, choices: [admin, viewer], default: viewer}
+    api:
+      base_path: /api/users
+      auth: authenticated
+      permissions: {list: role:admin, retrieve: own}
+
+  - name: Post
+    app: blog
+    timestamps: true
+    soft_delete: {enabled: true, include_restore: true}
+    fields:
+      - {name: title, type: string, max_length: 200, min_length: 3}
+      - {name: content, type: text}
+      - {name: status, type: enum, choices: [draft, published], default: draft}
+      - {name: tags, type: array, items: string, nullable: true}
+      - {name: location, type: point, nullable: true}   # GeoDjango
+    relations:
+      - {name: author, type: belongs_to, model: User, on_delete: CASCADE, related_name: posts}
+    serializer:                    # DRF serializer type (see m.yaml docs)
+      nested:                       # reads:  "author": {"id": 1, "name": "Ada"}
+        author: [id, name]          # (author is server-set: read-only nested)
+      # type: hyperlinked           # -> HyperlinkedModelSerializer + url field
+    api:
+      base_path: /api/posts
+      auth: public
+      permissions:
+        create: authenticated, role:admin
+        update: own, role:admin
+        destroy: role:admin
+      filters: [status, author]
+      search_fields: [title, content]
+      ordering: [created_at]
+    web:                           # HTML pages: class-based handlers
+      enabled: true                # /posts, /posts/new/, /posts/<id>/edit/, …
+      auth: authenticated
+      permissions: {list: public, detail: public, delete: role:admin}
+      paginate_by: 20

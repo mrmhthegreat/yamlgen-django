@@ -1,0 +1,13 @@
+"""Default pagination (m.yaml: api.pagination)."""
+from rest_framework.pagination import PageNumberPagination
+
+
+class DefaultPagination(PageNumberPagination):
+{% if api.pagination.enabled %}
+    page_size = {{ api.pagination.page_size }}
+{% if api.pagination.page_size_query_param %}
+    page_size_query_param = "{{ api.pagination.page_size_query_param }}"
+    max_page_size = {{ api.pagination.max_page_size }}
+{% endif %}{% else %}
+    page_size = None  # pagination disabled in m.yaml
+{% endif %}

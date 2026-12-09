@@ -1,0 +1,134 @@
+# ---------------------------------------------------------------------------
+#  examples/sqlite_local.yaml
+#  Local-dev variant of the master m.yaml: SQLite + SpatiaLite instead of
+#  PostgreSQL. Array fields are dropped (Postgres-only). Everything else -
+#  auth (allauth headless + JWT), geo, phone, soft delete, filters,
+#  serializer types (hyperlinked + nested), and the HTML web pages (web:)
+#  with their class-based handlers - stays.
+#
+#  Prereq for geo on sqlite:  sudo apt install libsqlite3-mod-spatialite
+#  Then:  yamlgen-django gen --config examples/sqlite_local.yaml
+# ---------------------------------------------------------------------------
+
+project:
+  name: blogapi
+  dir: backend-sqlite
+  description: "Blog API (sqlite local dev)"
+
+database:
+  engine: sqlite
+  sqlite_path_env: SQLITE_PATH
+
+api:
+  pagination: {enabled: true, page_size: 20}
+
+auth:
+  enabled: true
+  user_model: User
+  login_by: email
+  registration: {enabled: true}
+  email_verification: mandatory
+  groups: [admin, editor, viewer]
+  jwt: {access_token_minutes: 30, refresh_token_days: 7, rotate_refresh: true, blacklist: true}
+
+background_jobs:
+  enabled: true
+  schedule_store: static
+  tasks:
+    - {name: purge_stale_tokens, app: core, description: "Delete expired JWT blacklist tokens"}
+  jobs:
+    - name: nightly-purge
+      task: apps.core.tasks.purge_stale_tokens
+      schedule: "0 3 * * *"
+
+models:
+  - name: User
+    app: accounts
+    fields:
+      - {name: name, type: string, max_length: 150}
+      - {name: phone, type: phone_number, nullable: true}
+      - {name: location, type: point, nullable: true}
+      - {name: role, type: enum, choices: [admin, editor, viewer], default: viewer}
+    api:
+      base_path: /api/users
+      auth: authenticated
+      permissions: {list: role:admin, retrieve: own}
+      filters: [role, is_active]
+      search_fields: [name, email]
+      throttle: 300/day
+
+  - name: Category
+    app: blog
+    fields:
+      - {name: title, type: string, max_length: 100, unique: true}
+      - {name: description, type: text, nullable: true}
+    api:
+      base_path: /api/categories
+      auth: public
+    serializer: {type: hyperlinked}       # url field + HyperlinkedRelatedField
+    web: {enabled: true, auth: public}    # public HTML CRUD pages
+
+  - name: Post
+    app: blog
+    timestamps: true
+    soft_delete: {enabled: true, include_restore: true}
+    fields:
+      - {name: title, type: string, max_length: 200, min_length: 3}
+      - {name: slug, type: slug, unique: true}
+      - {name: content, type: text}
+      - {name: status, type: enum, choices: [draft, published, archived], default: draft}
+      - {name: views, type: positive_int, default: 0}
+      - {name: rating, type: float, min: 0, max: 5}
+      - {name: meta, type: json, nullable: true}
+      - {name: published_at, type: datetime, nullable: true}
+    relations:
+      - {name: author, type: belongs_to, model: User, on_delete: CASCADE, related_name: posts}
+      - {name: category, type: belongs_to, model: Category, on_delete: PROTECT, related_name: posts, nullable: true}
+    serializer:
+      nested:                              # sub-serialization (read + _id write)
+        author: [id, name]                # author is server-set → read-only nested
+        category: [id, title]             # writes take "category_id": <pk>
+    api:
+      base_path: /api/posts
+      auth: public
+      permissions:
+        create: authenticated, role:editor
+        update: own, role:editor
+        destroy: role:admin
+      filters: [status, author, category, published_at]
+      search_fields: [title, content]
+      ordering: [created_at]
+      page_size: 15
+      throttle: 1000/day
+    web:                                 # HTML pages: class-based handlers
+      enabled: true
+      base_path: /posts
+      auth: authenticated
+      permissions:
+        list: public
+        detail: public
+        create: role:editor
+        update: own
+        delete: role:admin
+
+  - name: Comment
+    app: blog
+    timestamps: true
+    soft_delete: true
+    fields:
+      - {name: body, type: text, min_length: 1}
+    relations:
+      - {name: post, type: belongs_to, model: Post, on_delete: CASCADE, related_name: comments}
+      - {name: author, type: belongs_to, model: User, on_delete: CASCADE, related_name: comments}
+      - {name: parent, type: belongs_to, model: Comment, on_delete: CASCADE, related_name: replies, nullable: true}
+    api:
+      base_path: /api/comments
+      auth: authenticated
+      own_records: true
+      filters: [post, author]
+      ordering: [created_at]
+    web:                                 # private pages: own comments only
+      enabled: true
+      base_path: /comments
+      auth: authenticated
+      permissions: {list: own, detail: own, update: own, delete: own}

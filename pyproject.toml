@@ -1,0 +1,67 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "yamlgen-django"
+version = "0.2.0"
+description = "YAML-driven Django REST API code generator - Django flavor of yaml-gen"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "yaml-gen contributors" }]
+keywords = ["django", "drf", "generator", "scaffold", "yaml", "code-generation", "allauth", "celery", "geodjango"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Framework :: Django",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Code Generators",
+]
+dependencies = [
+    "PyYAML>=6.0",
+    "Jinja2>=3.1",
+    "typer>=0.12",
+]
+
+[project.urls]
+Homepage = "https://github.com/mrmhthegreat/yaml-gen"
+Source = "https://github.com/mrmhthegreat/yaml-gen"
+
+[project.scripts]
+yamlgen-django = "yamlgen_django.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/yamlgen_django"]
+
+[tool.hatch.build.targets.sdist]
+include = ["/src", "/tests", "/README.md", "/m.yaml"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "django>=6.1,<6.2",
+    "djangorestframework",
+    "django-allauth",
+    "djangorestframework-simplejwt",
+    "django-filter",
+    "django-phonenumber-field",
+    "phonenumbers",
+    "django-cors-headers",
+    "celery[redis]",
+    "django-celery-beat",
+    "djangorestframework-gis",
+    "Pillow",
+    "psycopg[binary]",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "smoke: tests that run a real Django project generated from m.yaml",
+]

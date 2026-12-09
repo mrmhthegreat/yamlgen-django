@@ -1,0 +1,4 @@
+{% if background_jobs.enabled %}from .celery import app as celery_app
+
+__all__ = ("celery_app",)
+{% endif %}

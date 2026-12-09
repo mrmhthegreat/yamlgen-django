@@ -1,0 +1,38 @@
+"""Core HTML handlers: home page + session login/logout for the web front.
+
+allauth stays headless (API-only); these pages use Django's own session
+auth (ModelBackend) so the HTML front works without any allauth pages.
+"""
+from django import forms
+from django.contrib.auth import views as auth_views
+from django.views.generic import TemplateView
+
+
+class HomeView(TemplateView):
+    """Web front index - links to every model page."""
+
+    template_name = "core/home.html"
+
+
+{% if auth.enabled and auth.login_by == "email" %}class EmailAuthenticationForm(auth_views.AuthenticationForm):
+    """Login form that asks for the email (USERNAME_FIELD is email)."""
+
+    username = forms.EmailField(label="Email")
+
+
+class WebLoginView(auth_views.LoginView):
+    template_name = "core/login.html"
+    redirect_authenticated_user = True
+    authentication_form = EmailAuthenticationForm
+{% elif auth.enabled and auth.login_by == "email_or_username" %}class WebLoginView(auth_views.LoginView):
+    template_name = "core/login.html"
+    redirect_authenticated_user = True
+    authentication_form = auth_views.AuthenticationForm
+{% else %}
+class WebLoginView(auth_views.LoginView):
+    template_name = "core/login.html"
+    redirect_authenticated_user = True
+{% endif %}
+
+class WebLogoutView(auth_views.LogoutView):
+    next_page = "/"

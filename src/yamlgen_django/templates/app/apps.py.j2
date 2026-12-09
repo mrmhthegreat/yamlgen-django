@@ -1,0 +1,23 @@
+from django.apps import AppConfig
+{% if app.has_user_model and auth.groups %}
+
+
+def _seed_groups(sender, **kwargs):
+    """Create the m.yaml auth.groups after migrate (idempotent)."""
+    from django.contrib.auth.models import Group
+
+    for name in {{ auth.groups | tojson }}:
+        Group.objects.get_or_create(name=name)
+
+
+{% endif %}
+class {{ app.class_name }}(AppConfig):
+    name = "apps.{{ app.app }}"
+    verbose_name = "{{ app.app.replace('_', ' ').title() }}"
+{% if app.has_user_model and auth.groups %}
+
+    def ready(self):
+        from django.db.models.signals import post_migrate
+
+        post_migrate.connect(_seed_groups, sender=self)
+{% endif %}

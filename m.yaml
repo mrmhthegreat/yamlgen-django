@@ -1,0 +1,435 @@
+# ═══════════════════════════════════════════════════════════════════════════
+#
+#   MASTER CONFIG GUIDE — m.yaml  ·  yamlgen-django (Django edition)
+#   ONE FILE · ALL MODULES · FULL DOCUMENTATION
+#
+# ═══════════════════════════════════════════════════════════════════════════
+#
+#  This file is BOTH a valid config and the full documentation for the
+#  Django port of yaml-gen. Every option is explained inline:
+#     1. Copy it, delete (or set `enabled: false` on) every module you do
+#        NOT need, keep only what you want.
+#     2. Run:  yamlgen-django gen --config m.yaml
+#     3. cd backend && pip install -r requirements.txt
+#        python manage.py makemigrations && python manage.py migrate
+#
+#  GENERATED STACK (latest stable, verified together):
+#     Django 6.1 LTS-line · Django REST Framework · django-allauth (headless
+#     API mode, no HTML) · SimpleJWT · django-filter · Celery + beat ·
+#     GeoDjango (PostGIS/SpatiaLite) · django-phonenumber-field · Django admin
+#
+# ───────────────────────────────────────────────────────────────────────────
+#  LEGEND
+# ───────────────────────────────────────────────────────────────────────────
+#   [C]  Compulsory   — generator refuses to generate if missing/invalid
+#   [O]  Optional     — has a shown default
+#   [D]  Default      — value used when the key is omitted
+#   [!]  Warning      — a wrong value breaks the generated project at runtime
+#   [?]  Conditional  — only relevant when the parent feature is enabled
+#   [X]  Example      — sample block; copy or delete it
+#
+#   Lines starting with `# key:` are DISABLED options — remove the `# `
+#   to turn them on.
+#
+# ───────────────────────────────────────────────────────────────────────────
+#  WHAT CHANGED vs the GO EDITION (and why)
+# ───────────────────────────────────────────────────────────────────────────
+#   framework (fiber/gin/chi)    → removed. Django + DRF is the stack.
+#   sqlc / DTO / queries layer   → removed. Django ORM + ModelSerializer
+#                                  (serializer types: model | hyperlinked,
+#                                  nested sub-serializers, depth).
+#   rbac matrix + permissions   → Django groups + per-action permission
+#                                  strings (role:<name>, own, staff, public).
+#   web dashboard HTML           → simple server-rendered HTML pages per model
+#                                  (web: section - class-based handlers for
+#                                  list/detail/create/update/delete + session
+#                                  login) IN ADDITION to the Django admin.
+#   session / web_auth           → allauth headless = API-only auth; the HTML
+#                                  pages use Django's own session login.
+#   cron (robfig) + queue        → Celery worker + beat (static or DB schedule).
+#   chat / fcm / imap / sse /    → out of scope in v1 (planned: Channels).
+#     websocket / payment / seo /
+#     storage providers / i18n / template_engine
+#   geo structs + e164 validate  → first-class field types: point, polygon…
+#                                  (GeoDjango) and phone_number.
+# ───────────────────────────────────────────────────────────────────────────
+
+project:                         # ─── the Django project itself ────────────
+  name: blogapi                  # [C] lowercase python identifier [!]
+  dir: backend                   # [O] output directory [D backend]
+  python_version: "3.12"         # [O] documented in README [D 3.12]
+  description: "Blog API"        # [O] goes into generated README
+  secret_key_env: DJANGO_SECRET_KEY   # [?] [D DJANGO_SECRET_KEY]
+  debug_env: DJANGO_DEBUG            # [?] [D DJANGO_DEBUG]
+  allowed_hosts_env: DJANGO_ALLOWED_HOSTS  # [?] [D DJANGO_ALLOWED_HOSTS]
+  time_zone: UTC                 # [O] [D UTC] (also default beat tz)
+  # language_code: en-us         # [O] [D en-us]
+
+database:                        # ─── database engine ─────────────────────
+  engine: postgresql             # [C] postgresql | sqlite [D postgresql]
+  name_env: POSTGRES_DB          # [?] [D POSTGRES_DB]  database name env var
+  user_env: POSTGRES_USER        # [?] [D POSTGRES_USER]
+  password_env: POSTGRES_PASSWORD  # [?] [D POSTGRES_PASSWORD]
+  host_env: POSTGRES_HOST        # [?] [D POSTGRES_HOST]
+  port_env: POSTGRES_PORT        # [?] [D POSTGRES_PORT]
+  sqlite_path_env: SQLITE_PATH    # [?] [D SQLITE_PATH] used when engine: sqlite
+  conn_max_age: 60               # [O] persistent connections [D 60]
+  # ssl_require: true            # [O] [D false]
+  # spatialite_library: mod_spatialite.so  # [?] [D mod_spatialite.so]
+  # [!] postgresql + geo fields → PostGIS extension required (auto-detected).
+  # [!] sqlite + geo fields     → SpatiaLite; generated settings read
+  #     SPATIALITE_LIBRARY_PATH (default: apt package libsqlite3-mod-spatialite)
+
+api:                            # ─── global REST (DRF) defaults ───────────
+  pagination:
+    enabled: true               # [O] [D true]
+    page_size: 20               # [O] [D 20]
+    page_size_query_param: page_size  # [O] [D page_size] "" disables client override
+    max_page_size: 200          # [O] [D 200]
+  throttling:
+    enabled: false              # [O] [D false] global anon/user rate limits
+    anon: 100/day               # [?] [D 100/day]
+    user: 1000/day              # [?] [D 1000/day]
+
+cors:                           # ─── django-cors-headers ──────────────────
+  enabled: false                # [O] [D false]
+  allow_origins_env: CORS_ALLOWED_ORIGINS  # [?] [D CORS_ALLOWED_ORIGINS] comma list
+  # allow_all: true             # [!] dev only — never in production
+
+auth:                           # ─── allauth (headless) + SimpleJWT ───────
+  enabled: true                 # [O] [D false] master switch
+  user_model: User               # [C when enabled] must match a model below
+  login_by: email                # [O] email | username | email_or_username [D email]
+  registration:
+    enabled: true                # [?] [D true] allauth headless signup endpoint
+    # extra_fields: [name, phone]  # [?] fields the signup form accepts
+  email_verification: mandatory # [?] mandatory | optional | none [D mandatory]
+  password_validation:           # [?] Django password validators
+    min_length: 8                # [?] [D 8]
+    require_uppercase: true      # [?] [D true]
+    require_lowercase: true      # [?] [D true]
+    require_number: true         # [?] [D true]
+    # require_special: true      # [?] [D false]
+  groups: [admin, editor, viewer]  # [?] seeded as Django groups (data migration)
+  jwt:                           # [?] SimpleJWT settings
+    access_token_minutes: 30     # [?] [D 30]
+    refresh_token_days: 7        # [?] [D 7]
+    rotate_refresh: true         # [?] [D true]
+    blacklist: true              # [?] [D true] token blacklist on rotation/logout
+  # social:                      # [X] allauth providers — client id/secret envs
+  #   google:
+  #     client_id_env: GOOGLE_CLIENT_ID      # [D <PROVIDER>_CLIENT_ID]
+  #     secret_env: GOOGLE_CLIENT_SECRET    # [D <PROVIDER>_SECRET]
+  #   github: ~                   # defaults: GITHUB_CLIENT_ID / GITHUB_SECRET
+
+email:                          # ─── SMTP for verification / reset mails ──
+  enabled: false                # [O] [D false] when off, Django uses the
+                                # console backend while DEBUG=true (dev only)
+  host_env: EMAIL_HOST          # [?] [D EMAIL_HOST]
+  port_env: EMAIL_PORT          # [?] [D EMAIL_PORT]
+  user_env: EMAIL_USER          # [?] [D EMAIL_USER]
+  password_env: EMAIL_PASSWORD  # [?] [D EMAIL_PASSWORD]
+  use_tls: true                 # [?] [D true]
+  from_email: "webmaster@localhost"  # [?] [D webmaster@localhost]
+
+background_jobs:                # ─── Celery workers + beat scheduler ───────
+  enabled: false                # [O] [D false] replaces Go cron + queue
+  broker_url_env: CELERY_BROKER_URL      # [?] [D CELERY_BROKER_URL] redis://…
+  result_backend_env: CELERY_RESULT_BACKEND  # [?] [D CELERY_RESULT_BACKEND]
+  timezone: UTC                 # [?] [D project.time_zone]
+  schedule_store: static        # [?] static | database [D static]
+                                #   static  → beat_schedule in config/celery.py
+                                #   database→ django-celery-beat admin UI
+  tasks:                        # [?] stubs generated as apps.<app>.tasks.<name>
+    - name: purge_stale_tokens  # [C] snake_case function name
+      app: core                 # [O] app label [D core]
+      description: "Delete expired JWT blacklist tokens"
+  jobs:                         # [?] beat entries (like Go cron jobs)
+    - name: nightly-purge       # [C] unique job name
+      task: apps.core.tasks.purge_stale_tokens  # [C] dotted task path
+      schedule: "0 3 * * *"     # [?] 5-field cron: minute hour dom month dow
+      # interval: 3600          # [?] alternative: every N seconds
+      queue: celery             # [O] [D celery]
+      enabled: true             # [O] [D true]
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  MODELS — fields, relations, REST API, admin
+# ═══════════════════════════════════════════════════════════════════════════
+#
+#  Every model becomes a Django app `apps/<app>/` with models / serializers /
+#  views (ModelViewSet) / filters / urls / admin. Models sharing the same
+#  `app:` label live together in one app.
+#
+#  FIELD TYPES
+#    text:       string (≤255, max_length) · text · slug · email · url ·
+#                uuid · ip
+#    numbers:    int · smallint · bigint · positive_int · positive_smallint ·
+#                float · decimal (max_digits, decimal_places) · bool
+#    date/time:  date · datetime · time · duration
+#    structured: json · enum (choices) · array (items: type — Postgres only)
+#    rich (new): phone_number (E.164 via django-phonenumber-field) ·
+#                point / linestring / polygon / multipoint / multilinestring /
+#                multipolygon / geometrycollection / geometry (GeoDjango) ·
+#                file · image (Pillow)
+#    nullable:   any type + `nullable: true` (or the Go-style "*string" syntax)
+#
+#  FIELD OPTIONS
+#    nullable · unique · index · default · primary · help_text · verbose_name
+#    max_length / min_length (strings) · min / max (numbers) · regex
+#    choices (enum) · max_digits / decimal_places (decimal)
+#    items (array) · upload_to (file/image) · srid (geo, default 4326)
+#    read_only / write_only / required (serializer control)
+#
+#  RELATIONS  (relations:)
+#    belongs_to   → ForeignKey on THIS model        (on_delete, related_name)
+#    one_to_one   → OneToOneField on THIS model
+#    many_to_many → ManyToManyField on THIS model
+#    has_many / has_one → reverse side, nothing generated on this model;
+#                   the target model must declare the belongs_to/one_to_one.
+#    on_delete: CASCADE [D] | PROTECT | SET_NULL (needs nullable: true) |
+#               SET_DEFAULT | DO_NOTHING | RESTRICT
+#
+#  api:      enabled [D true] · base_path [D /api/<plural-kebab>] ·
+#            auth: public | authenticated [D] | staff | role:<name> | own
+#                  (comma/space separated combos = AND)
+#            permissions: per-action {list, retrieve, create, update,
+#                  partial_update, destroy} overrides
+#            own_records: scope list/retrieve/update/destroy to the owner
+#            filters: [field list → DjangoFilterBackend]
+#            search_fields: [→ SearchFilter ?q=]
+#            ordering: [→ OrderingFilter ?ordering=]
+#            pagination / page_size (per model override) · throttle: "500/day"
+#
+#  serializer:  DRF serializer type for this model [D type: model]
+#            type: model [D] → ModelSerializer, relations as primary keys:
+#                  "category": 3
+#            type: hyperlinked → HyperlinkedModelSerializer with a "url"
+#                  field + HyperlinkedRelatedField relations:
+#                  "url": "/api/posts/1/", "category": "/api/categories/3/"
+#                  (relation targets need api.enabled)
+#            nested: <relation>: [target fields] → sub-serializer (reads get
+#                  an object instead of a PK; writes take <relation>_id, or
+#                  <relation>_ids for many-to-many):
+#                      "author": {"id": 1, "name": "Ada"}   ← read
+#                      "author_id": 1                          ← write
+#                  Server-set FKs (author) stay read-only.
+#            depth: N [D 0] → DRF Meta.depth (nested read of all relations)
+#
+#  web:      enabled [D false] → simple HTML pages with class-based handlers
+#            for list / detail / create / update / delete (plain HTML, no JS;
+#            templates under apps/<app>/templates/ - restyle freely).
+#            base_path: [D /<plural-kebab>] → /posts, /posts/new/,
+#                  /posts/<id>/, /posts/<id>/edit/, /posts/<id>/delete/
+#            auth: public | authenticated [D] | staff | role:<name> | own
+#                  (exactly one token per page; 'own' needs a user FK)
+#            permissions: per-page {list, detail, create, update, delete}
+#            paginate_by: 20 [D] · fields: [form fields; auto when empty]
+#            A home page at / plus /login/ + /logout/ (session auth) are
+#            generated with the web front. Geo/array fields are left out of
+#            the default forms (no plain-HTML widget); add them via fields:.
+#            The user model itself gets no web pages (use admin/API).
+#
+#  admin:    enabled [D true] · list_display / list_filter / search_fields
+#            (auto from fields when empty)
+
+models:
+  # ─────────────────────────────────────────────────────────────────────
+  #  USER MODEL  (referenced by auth.user_model)
+  #  Auto-injected when missing: email (or username per login_by, unique),
+  #  is_active, is_staff, date_joined. password/last_login/groups/
+  #  user_permissions/is_superuser come from AbstractBaseUser +
+  #  PermissionsMixin. Social provider IDs are stored by allauth
+  #  (SocialAccount table) — no manual <Provider>ID columns needed.
+  # ─────────────────────────────────────────────────────────────────────
+  - name: User
+    app: accounts
+    fields:
+      - name: name
+        type: string
+        max_length: 150
+        help_text: "Display name"
+      - name: phone
+        type: phone_number      # E.164 validation via phonenumbers
+        nullable: true
+      - name: avatar
+        type: image             # Pillow; uploaded to media/avatars/
+        nullable: true
+      - name: location          # GeoDjango PointField (PostGIS/SpatiaLite)
+        type: point
+        nullable: true
+        # srid: 4326            # [D 4326]
+      - name: bio
+        type: text
+        nullable: true
+      - name: role             # role:<name> permissions check this field
+        type: enum
+        choices: [admin, editor, viewer]
+        default: viewer
+    api:
+      base_path: /api/users
+      auth: authenticated
+      permissions:
+        list: role:admin        # only admins can list users
+        retrieve: own          # …or fetch your own record
+      filters: [role, is_active]
+      search_fields: [name, email]
+      throttle: 300/day
+
+  # ─────────────────────────────────────────────────────────────────────
+  #  CONTENT MODELS (typical blog example) [X] — delete freely
+  # ─────────────────────────────────────────────────────────────────────
+  - name: Category
+    app: blog
+    fields:
+      - name: title
+        type: string
+        max_length: 100
+        unique: true
+      - name: description
+        type: text
+        nullable: true
+    api:
+      base_path: /api/categories
+      auth: public
+    serializer:                    # [X] hyperlink style for this model
+      type: hyperlinked             # → url field + HyperlinkedRelatedField
+    web:                           # [X] fully public HTML pages
+      enabled: true                # → /categories, /categories/new/, …
+      auth: public
+
+  - name: Post
+    app: blog
+    table_name: posts           # [O] Meta.db_table override
+    timestamps: true            # created_at + updated_at (read-only)
+    soft_delete:                # deleted_at + filtered default manager
+      enabled: true             # + POST /api/posts/{id}/restore/
+      include_restore: true
+    fields:
+      - name: title
+        type: string
+        max_length: 200
+        min_length: 3
+      - name: slug
+        type: slug
+        unique: true
+      - name: content
+        type: text
+      - name: status
+        type: enum
+        choices:
+          - draft
+          - value: published    # explicit value / label form
+            label: "Published"
+          - archived
+        default: draft
+      - name: views
+        type: positive_int
+        default: 0
+      - name: rating
+        type: float
+        min: 0
+        max: 5
+      - name: tags              # Postgres-only typed array
+        type: array
+        items: string
+        nullable: true
+      - name: meta
+        type: json
+        nullable: true
+      - name: published_at
+        type: datetime
+        nullable: true
+      - name: cover
+        type: image
+        nullable: true
+    relations:
+      - name: author            # belongs_to → ForeignKey(Post.author)
+        type: belongs_to
+        model: User
+        on_delete: CASCADE
+        related_name: posts     # user.posts.all()
+      - name: category
+        type: belongs_to
+        model: Category
+        on_delete: PROTECT
+        related_name: posts
+        nullable: true
+      - name: reviewers         # m2m with the user model
+        type: many_to_many
+        model: User
+        related_name: reviewed_posts
+    serializer:                  # [X] sub-serialization for reads:
+      nested:                    #   "author": {"id": 1, "name": "Ada"}
+        author: [id, name]       # author is server-set → read-only nested
+        category: [id, title]    # writes take "category_id": 3
+    api:
+      base_path: /api/posts
+      auth: public              # default for list/retrieve
+      permissions:
+        create: authenticated, role:editor
+        update: own, role:editor
+        partial_update: own, role:editor
+        destroy: role:admin
+      own_records: false        # true → users only see/edit their own posts
+      filters: [status, category, published_at]
+      search_fields: [title, content]
+      ordering: [created_at, views]   # ?ordering=-views
+      page_size: 15
+      throttle: 1000/day
+    web:                        # [X] HTML pages for posts - class-based handlers
+      enabled: true
+      base_path: /posts         # [D /posts]  /posts, /posts/new/, /posts/<id>/edit/ …
+      auth: authenticated      # default for every page
+      permissions:              # per-page overrides
+        list: public           # everyone can browse
+        detail: public
+        create: role:editor    # EditorRequiredMixin on the create handler
+        update: own            # owner mixin; staff can edit anything
+        delete: role:admin
+      paginate_by: 20
+      # fields: [title, slug, content, status]   # form fields override
+
+  - name: Comment
+    app: blog
+    timestamps: true
+    soft_delete: true
+    fields:
+      - name: body
+        type: text
+        min_length: 1
+    relations:
+      - name: post
+        type: belongs_to
+        model: Post
+        on_delete: CASCADE
+        related_name: comments
+      - name: author
+        type: belongs_to
+        model: User
+        on_delete: CASCADE
+        related_name: comments
+      - name: parent            # self-referential comment tree
+        type: belongs_to
+        model: Comment
+        on_delete: CASCADE
+        related_name: replies
+        nullable: true
+    api:
+      base_path: /api/comments
+      auth: authenticated
+      own_records: true         # users only see/edit their own comments
+      filters: [post, author]
+      ordering: [created_at]
+    web:                       # [X] private pages: users manage own comments
+      enabled: true
+      base_path: /comments
+      auth: authenticated
+      permissions:
+        list: own              # → queryset filtered to the logged-in author
+        detail: own
+        update: own
+        delete: own
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  END — everything above is a working example; prune what you don't need.
+# ═══════════════════════════════════════════════════════════════════════════
