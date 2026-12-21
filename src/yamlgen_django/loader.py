@@ -9,28 +9,38 @@ Hard errors abort generation; warnings are reported but generation proceeds.
 
 from __future__ import annotations
 
+import difflib
 import re
+import typing
+from pathlib import Path
 from typing import Any
 
 import yaml
 
 from . import fields as field_registry
+from .checks import assign_related_names, run_checks
+from .cronexpr import parse_cron
 from .errors import ConfigError, Diagnostics
+from .naming import is_identifier, plural as _plural, snake as _snake
 from .schema import (
-    AdminConfig, Api, ApiConfig, Auth, BackgroundJobs, Config, Cors,
-    Database, Email, JobDef, JwtConfig, Model, ModelField, PasswordValidation,
-    PaginationConfig, Project, RegistrationConfig, Relation, SerializerConfig,
-    SocialProvider, SoftDelete, TaskDef, ThrottlingConfig, WebConfig,
+    AdminConfig, Api, ApiConfig, Config, JobDef, Model, ModelField,
+    PaginationConfig, Relation, SerializerConfig, SocialProvider, SoftDelete,
+    TaskDef, ThrottlingConfig, WebConfig,
 )
 
-IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 MODEL_RE = re.compile(r"^[A-Z][A-Za-z0-9]*$")
-CRON_FIELD_RE = re.compile(r"^(\*|\d+|\*/\d+|[\d,\-]+(/[1-9]\d*)?)$")
+PATH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 KNOWN_SOCIAL_PROVIDERS = {
     "google", "github", "facebook", "apple", "microsoft", "discord",
-    "linkedin", "linkedin_oauth2", "twitter", "x", "gitlab", "amazon",
-    "bitbucket", "keycloak", "okta", "auth0", "openid_connect",
+    "linkedin_oauth2", "twitter", "twitter_oauth2", "gitlab", "amazon",
+    "amazon_cognito", "bitbucket_oauth2", "okta", "auth0", "openid_connect",
+    "slack", "spotify", "twitch", "reddit", "dropbox", "notion", "figma",
+}
+# names people expect -> the module django-allauth actually ships
+SOCIAL_PROVIDER_ALIASES = {
+    "linkedin": "linkedin_oauth2", "x": "twitter_oauth2",
+    "bitbucket": "bitbucket_oauth2", "keycloak": "openid_connect",
 }
 
 ON_DELETE_VALUES = {"CASCADE", "PROTECT", "SET_NULL", "SET_DEFAULT", "DO_NOTHING", "RESTRICT"}
@@ -45,74 +55,110 @@ RESERVED_WEB_PREFIXES = {"api", "admin", "accounts", "login", "logout",
 SERIALIZER_TYPES = {"model", "hyperlinked"}
 
 
-def _snake(name: str) -> str:
-    s1 = re.sub(r"(.)([A-Z][a-z]+)", r"\1_\2", name)
-    return re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s1).lower()
-
-
-def _plural(word: str) -> str:
-    if word.endswith("s") or word.endswith("x") or word.endswith("ch") or word.endswith("sh"):
-        return word + "es"
-    if word.endswith("y") and not word.endswith(("ay", "ey", "oy", "uy")):
-        return word[:-1] + "ies"
-    return word + "s"
-
-
 # ---------------------------------------------------------------------------
 # generic mapping helpers
 # ---------------------------------------------------------------------------
 
 
-def _apply(obj: Any, data: dict, path: str, d: Diagnostics, *,
-           known: dict[str, Any] | None = None,
-           exclude: set[str] | None = None) -> None:
-    """Copy matching keys from a raw dict onto a dataclass instance.
+def _apply(obj: Any, data: Any, path: str, d: Diagnostics, *,
+           known: set[str], exclude: set[str] | None = None) -> None:
+    """Copy the ``known`` keys of a raw dict onto a dataclass instance.
 
-    ``exclude`` lists keys handled by the caller (nested structures with
-    their own loaders) so they are not blindly assigned here.
+    Values are checked against the dataclass annotations, so a wrong type is
+    reported here instead of ending up in the generated code. ``exclude``
+    lists keys handled by the caller (nested structures with their own
+    loaders).
     """
     if not isinstance(data, dict):
         d.error(f"expected a mapping, got {type(data).__name__}", path)
         return
     exclude = exclude or set()
+    hints = typing.get_type_hints(type(obj))
     for key, value in data.items():
         if key in exclude:
             continue
-        attr = key.replace("-", "_")
-        if not hasattr(obj, attr):
-            hint = ""
-            if known:
-                close = [k for k in known if k.startswith(attr[:3])]
-                if close:
-                    hint = f" (did you mean: {', '.join(close)}?)"
+        attr = str(key).replace("-", "_")
+        if attr not in known or attr not in hints:
+            close = difflib.get_close_matches(attr, sorted(known), n=2)
+            hint = f" (did you mean: {', '.join(close)}?)" if close else ""
             d.warning(f"unknown option '{key}' ignored{hint}", path)
             continue
-        current = getattr(obj, attr)
+        if value is None and hints[attr] is not Any:
+            continue  # "key:" with nothing after it keeps the default
         try:
-            setattr(obj, attr, _coerce_value(current, value, f"{path}.{key}", d))
+            setattr(obj, attr, _coerce_value(hints[attr], value))
         except ConfigError as e:
             d.error(str(e), f"{path}.{key}")
 
 
-def _coerce_value(current: Any, value: Any, path: str, d: Diagnostics) -> Any:
-    if isinstance(current, bool) or current is None and isinstance(value, bool):
+def _scalar_str(value: Any) -> str:
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        raise ConfigError(f"expected a string, got {value!r} (put quotes around it?)")
+    return str(value)
+
+
+def _coerce_value(hint: Any, value: Any) -> Any:
+    """Check ``value`` against a dataclass annotation and convert it."""
+    origin, args = typing.get_origin(hint), typing.get_args(hint)
+    if type(None) in args:  # Optional[X]
+        hint = next(a for a in args if a is not type(None))
+        origin, args = typing.get_origin(hint), typing.get_args(hint)
+    if hint is Any:
+        return value
+    if hint is bool:
         if not isinstance(value, bool):
             raise ConfigError(f"expected true/false, got {value!r}")
         return value
-    if isinstance(current, int) and not isinstance(current, bool):
+    if hint is int:
         try:
+            if isinstance(value, bool) or int(value) != float(value):
+                raise ValueError
             return int(value)
+        except (TypeError, ValueError, OverflowError):
+            raise ConfigError(f"expected an integer, got {value!r}") from None
+    if hint is float:
+        try:
+            if isinstance(value, bool):
+                raise ValueError
+            return value if isinstance(value, (int, float)) else float(value)
         except (TypeError, ValueError):
-            raise ConfigError(f"expected an integer, got {value!r}")
-    if isinstance(current, str):
+            raise ConfigError(f"expected a number, got {value!r}") from None
+    if hint is str:
         if not isinstance(value, str):
-            raise ConfigError(f"expected a string, got {value!r}")
+            raise ConfigError(f"expected a string, got {value!r} (put quotes around it?)")
         return value
-    if isinstance(current, list):
-        if isinstance(value, list):
-            return list(value)  # copy: never alias the raw YAML list
-        return [value]
+    if hint is list or origin is list:
+        items = list(value) if isinstance(value, list) else [value]  # copy: never alias raw YAML
+        return [_scalar_str(v) for v in items] if args == (str,) else items
+    if hint is dict or origin is dict:
+        if not isinstance(value, dict):
+            raise ConfigError(f"expected a mapping, got {value!r}")
+        return dict(value)
     return value
+
+
+def _permission_spec(value: Any, path: str, d: Diagnostics) -> str:
+    """A permission is a string or a list of tokens; both mean AND."""
+    try:
+        if isinstance(value, list):
+            return ", ".join(_scalar_str(v) for v in value)
+        return _coerce_value(str, value)
+    except ConfigError as e:
+        d.error(str(e), path)
+        return "authenticated"
+
+
+def _load_permissions(section: Any, valid: set[str], what: str, path: str,
+                      d: Diagnostics) -> None:
+    """Normalise ``auth`` / ``permissions`` of an api: or web: section."""
+    perms = {}
+    for action, spec in section.permissions.items():
+        if action not in valid:
+            d.error(f"{what}: unknown {'page' if 'detail' in valid else 'action'} '{action}' "
+                    f"(expected {' | '.join(sorted(valid))})", f"{path}.permissions")
+            continue
+        perms[action] = _permission_spec(spec, f"{path}.permissions.{action}", d)
+    section.permissions = perms
 
 
 # ---------------------------------------------------------------------------
@@ -134,15 +180,18 @@ def _load_field(raw: dict, idx: int, path: str, d: Diagnostics) -> ModelField:
                                    "max_length", "min_length", "min", "max", "regex",
                                    "choices", "max_digits", "decimal_places", "items",
                                    "upload_to", "srid", "read_only", "write_only",
-                                   "required", "blank"})
-    if min_alias is not None:
-        f.minimum = min_alias
-    if max_alias is not None:
-        f.maximum = max_alias
+                                   "required", "minimum", "maximum"})
+    for attr, alias, value in (("minimum", "min", min_alias), ("maximum", "max", max_alias)):
+        if value is None:
+            continue
+        try:
+            setattr(f, attr, _coerce_value(float, value))
+        except ConfigError as e:
+            d.error(str(e), f"{path}.{alias}")
 
     if not f.name:
         d.error("field is missing 'name'", path)
-    elif not IDENT_RE.match(f.name):
+    elif not is_identifier(f.name):
         d.error(f"field name '{f.name}' is not a valid Python identifier", path)
 
     if not f.type:
@@ -173,6 +222,8 @@ def _load_relation(raw: dict, idx: int, path: str, d: Diagnostics) -> Relation:
     _apply(r, raw, path, d, known={"name", "type", "model", "on_delete", "related_name", "nullable"})
     if not r.name:
         d.error("relation is missing 'name'", path)
+    elif not is_identifier(r.name):
+        d.error(f"relation name '{r.name}' is not a valid Python identifier", path)
     if not r.type:
         d.error(f"relation '{r.name or '?'}' is missing 'type'", path)
     elif r.type not in ("belongs_to", "has_many", "has_one", "many_to_many", "one_to_one"):
@@ -195,6 +246,9 @@ def _load_relation(raw: dict, idx: int, path: str, d: Diagnostics) -> Relation:
 
 def _load_model(raw: dict, path: str, d: Diagnostics) -> Model:
     m = Model()
+    if not isinstance(raw, dict):
+        d.error(f"model entry must be a mapping, got {type(raw).__name__}", path)
+        return m
     # soft_delete accepts bool or {enabled, include_restore}; handled manually below
     raw = dict(raw)
     soft_delete_raw = raw.pop("soft_delete", False)
@@ -205,11 +259,11 @@ def _load_model(raw: dict, path: str, d: Diagnostics) -> Model:
     if not m.name:
         d.error("model is missing 'name'", path)
         return m
-    if not MODEL_RE.match(m.name):
+    if not MODEL_RE.match(m.name) or not is_identifier(m.name):
         d.error(f"model name '{m.name}' must be PascalCase (e.g. BlogPost)", path)
     if not m.app:
         m.app = _snake(m.name)
-    elif not m.app.isidentifier() or not m.app.islower():
+    if not is_identifier(m.app) or not m.app.islower():
         d.error(f"app '{m.app}' must be a lowercase snake_case identifier", f"{path}.app")
 
     # fields - snapshot BEFORE _apply may alias m.fields to the raw list
@@ -240,6 +294,10 @@ def _load_model(raw: dict, path: str, d: Diagnostics) -> Model:
         m.soft_delete_cfg = cfg
     elif soft_delete_raw is True:
         m.soft_delete_cfg = SoftDelete(enabled=True, include_restore=True)
+    elif soft_delete_raw not in (False, None):
+        d.error(f"expected true/false or a mapping, got {soft_delete_raw!r}",
+                f"{path}.soft_delete")
+        m.soft_delete_cfg = SoftDelete(enabled=False)
     else:
         m.soft_delete_cfg = SoftDelete(enabled=False)
 
@@ -247,16 +305,14 @@ def _load_model(raw: dict, path: str, d: Diagnostics) -> Model:
     raw_api = raw.get("api")
     if raw_api is not None:
         api = ApiConfig()
+        if isinstance(raw_api, dict) and isinstance(raw_api.get("auth"), list):
+            raw_api = {**raw_api, "auth": _permission_spec(
+                raw_api["auth"], f"{path}.api.auth", d)}
         _apply(api, raw_api, f"{path}.api", d,
                known={"enabled", "base_path", "auth", "permissions", "own_records",
                       "filters", "search_fields", "ordering", "pagination",
                       "page_size", "throttle"})
-        for action, perm in list(api.permissions.items()):
-            if action not in VALID_ACTIONS:
-                d.error(
-                    f"permissions: unknown action '{action}' "
-                    f"(expected {' | '.join(sorted(VALID_ACTIONS))})", f"{path}.api.permissions",
-                )
+        _load_permissions(api, VALID_ACTIONS, "permissions", f"{path}.api", d)
         m.api = api
 
     # admin
@@ -308,17 +364,7 @@ def _load_model(raw: dict, path: str, d: Diagnostics) -> Model:
             _apply(web, raw_web, f"{path}.web", d,
                    known={"enabled", "base_path", "auth", "permissions", "paginate_by",
                           "fields"})
-            perms = {}
-            for action, spec in (web.permissions or {}).items():
-                if action not in WEB_ACTIONS:
-                    d.error(
-                        f"web.permissions: unknown page '{action}' "
-                        f"(expected {' | '.join(sorted(WEB_ACTIONS))})",
-                        f"{path}.web.permissions",
-                    )
-                    continue
-                perms[action] = str(spec)
-            web.permissions = perms
+            _load_permissions(web, WEB_ACTIONS, "web.permissions", f"{path}.web", d)
         m.web = web
 
     return m
@@ -343,15 +389,23 @@ def _inject_user_fields(cfg: Config, d: Diagnostics) -> None:
             f = ModelField(name=name, type=type_, **kw)
             user.fields.append(f)
             have.add(name)
-            d.warning(f"user model: auto-injected '{name}' ({type_}) for auth", "auth")
+            d.note(f"user model: auto-injected '{name}' ({type_}) for auth", "auth")
 
-    if login_by in ("email", "email_or_username"):
+    verification = cfg.auth.email_verification
+    if login_by in ("email", "email_or_username") or verification == "mandatory":
         _ensure("email", "email", unique=True, max_length=254)
+    elif verification == "optional":
+        _ensure("email", "email", nullable=True, max_length=254)
     if login_by in ("username", "email_or_username"):
         _ensure("username", "string", unique=True, max_length=150)
     _ensure("is_active", "bool", default=True)
     _ensure("is_staff", "bool", default=False)
     _ensure("date_joined", "datetime")
+
+    if user.soft_delete_cfg.enabled:
+        d.warning("soft_delete is not supported on the user model and was ignored; "
+                  "set is_active to false instead", f"models[{user.name}].soft_delete")
+        user.soft_delete_cfg = SoftDelete(enabled=False)
 
     # force unique + index on the USERNAME_FIELD
     username_field = "email" if login_by in ("email", "email_or_username") else "username"
@@ -360,6 +414,8 @@ def _inject_user_fields(cfg: Config, d: Diagnostics) -> None:
             f.unique = True
             f.index = True
             f.nullable = False
+        if f.name == "email" and verification == "mandatory":
+            f.nullable = False  # allauth needs an address to verify
 
 
 # ---------------------------------------------------------------------------
@@ -419,13 +475,19 @@ def _resolve_roles(cfg: Config) -> tuple[set[str], str | None]:
             else:
                 values.add(str(c))
         return values, "user.role field"
+    if not cfg.auth.enabled:
+        return set(), "auth.groups - role:<name> needs auth.enabled: true"
     return set(cfg.auth.groups), "auth.groups"
 
 
 def _validate_auth(cfg: Config, d: Diagnostics) -> None:
     if not cfg.auth.enabled:
-        if cfg.cors.enabled or cfg.auth.social_providers:
-            pass
+        locked = [m.name for m in cfg.models if m.api.enabled and "public" not in m.api.auth]
+        if locked:
+            d.warning(
+                f"auth is disabled but the API of {', '.join(locked)} requires a login; "
+                "clients can only use a Django session - set api.auth: public to open it",
+                "auth")
         return
 
     if not cfg.models:
@@ -464,11 +526,11 @@ def _validate_auth(cfg: Config, d: Diagnostics) -> None:
             )
         if not p.client_id_env:
             p.client_id_env = f"{p.name.upper().replace('OAUTH2', '')}_CLIENT_ID"
-            d.warning(f"social provider '{p.name}': client_id_env defaulted to {p.client_id_env}",
+            d.note(f"social provider '{p.name}': client_id_env defaulted to {p.client_id_env}",
                       "auth.social")
         if not p.secret_env:
             p.secret_env = f"{p.name.upper().replace('OAUTH2', '')}_SECRET"
-            d.warning(f"social provider '{p.name}': secret_env defaulted to {p.secret_env}",
+            d.note(f"social provider '{p.name}': secret_env defaulted to {p.secret_env}",
                       "auth.social")
 
     if cfg.auth.jwt.blacklist and not cfg.auth.jwt.rotate_refresh:
@@ -496,8 +558,6 @@ def _validate_models(cfg: Config, d: Diagnostics) -> None:
             fseen.add(f.name)
             if f.primary:
                 primaries += 1
-            if f.type == "file" and f.type == "image":
-                pass
             if f.nullable and f.primary:
                 d.error(f"field '{f.name}' cannot be both primary and nullable", f"{mpath}.fields")
         if primaries > 1:
@@ -526,8 +586,6 @@ def _validate_models(cfg: Config, d: Diagnostics) -> None:
                         "the reverse relation will not exist",
                         f"{mpath}.relations",
                     )
-            if r.type == "belongs_to" and target.is_user_model and not r.related_name:
-                r.related_name = _plural(_snake(m.name))  # e.g. posts
             if r.type in ("belongs_to", "one_to_one"):
                 if r.on_delete == "SET_NULL" and not r.nullable:
                     d.error(f"relation '{r.name}': SET_NULL requires nullable: true",
@@ -548,29 +606,13 @@ def _validate_models(cfg: Config, d: Diagnostics) -> None:
         if m.api.enabled:
             if not m.api.base_path:
                 m.api.base_path = "/api/" + _plural(_snake(m.name)).replace("_", "-")
-            if not m.api.base_path.startswith("/"):
-                d.error(f"api.base_path '{m.api.base_path}' must start with '/'", f"{mpath}.api")
+            m.api.base_path = _normalise_api_path(m.api.base_path, f"{mpath}.api.base_path", d)
             if m.api.base_path in seen_paths:
                 d.error(
                     f"api.base_path '{m.api.base_path}' already used by model "
                     f"'{seen_paths[m.api.base_path]}'", f"{mpath}.api",
                 )
             seen_paths[m.api.base_path] = m.name
-
-            # filters / search / ordering reference real fields or relations
-            known = fseen | rseen
-            for ref in m.api.filters:
-                if ref not in known:
-                    d.error(f"api.filters references unknown field '{ref}'", f"{mpath}.api.filters")
-            for ref in m.api.search_fields:
-                if ref not in known:
-                    d.error(f"api.search_fields references unknown field '{ref}'",
-                            f"{mpath}.api.search_fields")
-            for ref in m.api.ordering:
-                base = ref.lstrip("-")
-                if base not in known and base not in ("created_at", "updated_at"):
-                    d.error(f"api.ordering references unknown field '{ref}'",
-                            f"{mpath}.api.ordering")
 
             # own_records needs a belongs_to to the user model
             if m.api.own_records and not has_user_fk:
@@ -616,21 +658,6 @@ def _validate_models(cfg: Config, d: Diagnostics) -> None:
                         f"{mpath}.api.permissions",
                     )
 
-        # admin references
-        known = fseen | rseen
-        for ref in m.admin.list_display:
-            if ref not in known and ref not in ("id", "created_at", "updated_at"):
-                d.error(f"admin.list_display references unknown field '{ref}'",
-                        f"{mpath}.admin")
-        for ref in m.admin.list_filter:
-            if ref not in known and ref not in ("id", "created_at", "updated_at"):
-                d.error(f"admin.list_filter references unknown field '{ref}'",
-                        f"{mpath}.admin")
-        for ref in m.admin.search_fields:
-            if ref not in known:
-                d.error(f"admin.search_fields references unknown field '{ref}'",
-                        f"{mpath}.admin")
-
         # serializer -----------------------------------------------------
         ser = m.serializer
         declared = {r.name: r for r in m.relations
@@ -669,9 +696,13 @@ def _validate_models(cfg: Config, d: Diagnostics) -> None:
             tfields = ({f.name for f in target.fields}
                        | {r.name for r in target.relations
                           if r.type in ("belongs_to", "one_to_one", "many_to_many")}
-                       | {"id", "created_at", "updated_at"})
+                       | {target.pk_name}
+                       | ({"created_at", "updated_at"} if target.timestamps else set()))
             for nf in nfields:
-                if nf not in tfields:
+                if nf == "password":
+                    d.error(f"serializer.nested.{rel_name}: 'password' may never be "
+                            "serialized", f"{mpath}.serializer.nested.{rel_name}")
+                elif nf not in tfields:
                     d.error(
                         f"serializer.nested.{rel_name}: target model {target.name} "
                         f"has no field '{nf}'", f"{mpath}.serializer.nested.{rel_name}",
@@ -705,7 +736,11 @@ def _validate_models(cfg: Config, d: Diagnostics) -> None:
                 base = "/" + base.lstrip("/")
             base = "/" + base.lstrip("/").rstrip("/")
             m.web.base_path = base
-            first_seg = base.strip("/").split("/")[0]
+            segments = base.strip("/").split("/")
+            if not all(PATH_SEGMENT_RE.match(p) for p in segments):
+                d.error(f"web.base_path '{base}' may only contain letters, digits, "
+                        "'-', '_' and '/'", f"{mpath}.web.base_path")
+            first_seg = segments[0]
             if first_seg in RESERVED_WEB_PREFIXES:
                 d.error(
                     f"web.base_path '{base}' must not start with the reserved prefix "
@@ -763,11 +798,28 @@ def _validate_models(cfg: Config, d: Diagnostics) -> None:
                     f"{mpath}.web.permissions",
                 )
 
-            # web form fields reference real fields/relations
-            for ref in m.web.fields:
-                if ref not in fseen and ref not in rseen:
-                    d.error(f"web.fields references unknown field '{ref}'",
-                            f"{mpath}.web.fields")
+
+def _normalise_api_path(path: str, where: str, d: Diagnostics) -> str:
+    """``/api/posts/`` -> ``/api/posts``; paths outside /api/ are moved under it."""
+    if not path.startswith("/"):
+        d.error(f"api.base_path '{path}' must start with '/'", where)
+        path = "/" + path
+    parts = [p for p in path.split("/") if p]
+    if not all(PATH_SEGMENT_RE.match(p) for p in parts):
+        d.error(f"api.base_path '{path}' may only contain letters, digits, '-', '_' and '/'",
+                where)
+        return path
+    if parts[:1] != ["api"]:
+        fixed = "/api/" + "/".join(parts)
+        d.warning(f"api.base_path '{path}' is outside /api/; the endpoint is served at "
+                  f"'{fixed}'", where)
+        parts = ["api", *parts]
+    if len(parts) < 2:
+        d.error(f"api.base_path '{path}' needs a name after /api/", where)
+    elif parts[1] in ("auth", "health"):
+        d.error(f"api.base_path '{path}' is reserved for the built-in "
+                f"/api/{parts[1]}/ endpoints", where)
+    return "/" + "/".join(parts)
 
 
 def _validate_background_jobs(cfg: Config, d: Diagnostics) -> None:
@@ -783,13 +835,20 @@ def _validate_background_jobs(cfg: Config, d: Diagnostics) -> None:
         if not t.name:
             d.error("task is missing 'name'", tpath)
             continue
-        if not IDENT_RE.match(t.name):
+        if not is_identifier(t.name):
             d.error(f"task name '{t.name}' must be a snake_case identifier", tpath)
         t.app = t.app or "core"
-        known_tasks.add(f"apps.{t.app}.tasks.{t.name}")
+        dotted = f"apps.{t.app}.tasks.{t.name}"
+        if dotted in known_tasks:
+            d.error(f"task '{t.name}' is declared twice in app '{t.app}'", tpath)
+        known_tasks.add(dotted)
 
+    seen_jobs: set[str] = set()
     for j in bj.jobs:
         jpath = f"background_jobs.jobs[{j.name}]"
+        if j.name in seen_jobs:
+            d.error(f"duplicate job name '{j.name}'", jpath)
+        seen_jobs.add(j.name)
         if not j.name:
             d.error("job is missing 'name'", jpath)
         if not j.task:
@@ -807,19 +866,13 @@ def _validate_background_jobs(cfg: Config, d: Diagnostics) -> None:
             d.error(f"job '{j.name}': missing schedule (5-field cron) or interval (seconds)",
                     jpath)
         if j.schedule:
-            parts = j.schedule.split()
-            if len(parts) != 5:
-                d.error(
-                    f"job '{j.name}': cron expression must have 5 fields "
-                    f"'minute hour day-of-month month day-of-week', got {len(parts)}",
-                    jpath,
-                )
-            else:
-                for i, p in enumerate(parts):
-                    if not CRON_FIELD_RE.match(p):
-                        d.error(f"job '{j.name}': invalid cron field '{p}' "
-                                f"(position {i + 1})", jpath)
-        if j.interval and j.interval < 5:
+            try:
+                parse_cron(j.schedule)
+            except ValueError as e:
+                d.error(f"job '{j.name}': {e}", jpath)
+        if j.interval < 0 or j.expires < 0:
+            d.error(f"job '{j.name}': interval and expires must be positive", jpath)
+        if 0 < j.interval < 5:
             d.warning(f"job '{j.name}': interval under 5s will hammer the broker", jpath)
 
     if bj.schedule_store not in ("static", "database"):
@@ -834,6 +887,22 @@ def _validate_background_jobs(cfg: Config, d: Diagnostics) -> None:
 # ---------------------------------------------------------------------------
 
 
+class _StrictLoader(yaml.SafeLoader):
+    """SafeLoader that refuses duplicate keys (YAML silently keeps the last one)."""
+
+    def construct_mapping(self, node, deep=False):
+        seen = set()
+        for key_node, _ in node.value:
+            if key_node.tag == "tag:yaml.org,2002:merge" \
+                    or not isinstance(key_node, yaml.ScalarNode):
+                continue
+            if key_node.value in seen:
+                raise yaml.constructor.ConstructorError(
+                    None, None, f"duplicate key '{key_node.value}'", key_node.start_mark)
+            seen.add(key_node.value)
+        return super().construct_mapping(node, deep=deep)
+
+
 def load_config(text: str | None = None, *, path: str = "m.yaml") -> tuple[Config, Diagnostics]:
     """Parse and validate m.yaml. Returns (config, diagnostics).
 
@@ -841,10 +910,16 @@ def load_config(text: str | None = None, *, path: str = "m.yaml") -> tuple[Confi
     are collected in diagnostics instead.
     """
     if text is None:
-        with open(path, encoding="utf-8") as fh:
-            text = fh.read()
+        try:
+            text = Path(path).read_text(encoding="utf-8-sig")
+        except FileNotFoundError:
+            raise ConfigError(
+                f"config file '{path}' not found (create one with 'yamlgen-django init')"
+            ) from None
+        except (OSError, UnicodeDecodeError) as e:
+            raise ConfigError(f"cannot read '{path}': {e}") from e
     try:
-        raw = yaml.safe_load(text) or {}
+        raw = yaml.load(text, Loader=_StrictLoader) or {}
     except yaml.YAMLError as e:
         raise ConfigError(f"invalid YAML: {e}") from e
     if not isinstance(raw, dict):
@@ -852,6 +927,14 @@ def load_config(text: str | None = None, *, path: str = "m.yaml") -> tuple[Confi
 
     d = Diagnostics()
     cfg = Config(raw=raw)
+
+    sections = {"project", "database", "api", "cors", "auth", "email",
+                "background_jobs", "models"}
+    for key in raw:
+        if key not in sections:
+            close = difflib.get_close_matches(str(key), sorted(sections), n=1)
+            d.warning(f"unknown section '{key}' ignored"
+                      + (f" (did you mean: {close[0]}?)" if close else ""))
 
     for section in ("project", "database", "api", "cors", "auth", "email", "background_jobs"):
         data = raw.get(section)
@@ -869,6 +952,9 @@ def load_config(text: str | None = None, *, path: str = "m.yaml") -> tuple[Confi
                           "spatialite_library"})
         elif section == "api":
             api_data = data or {}
+            for key in api_data:
+                if key not in ("pagination", "throttling"):
+                    d.warning(f"unknown option '{key}' ignored", "api")
             pag = PaginationConfig()
             _apply(pag, api_data.get("pagination") or {}, "api.pagination", d,
                    known={"enabled", "page_size", "page_size_query_param", "max_page_size"})
@@ -885,20 +971,28 @@ def load_config(text: str | None = None, *, path: str = "m.yaml") -> tuple[Confi
                    known={"enabled", "user_model", "login_by", "registration",
                           "email_verification", "password_validation", "groups", "jwt",
                           "social"})
-            reg_data = api_dict(data or {}, "registration")
+            reg_data = _sub_section(data or {}, "registration", "auth", d)
             _apply(cfg.auth.registration, reg_data, "auth.registration", d,
                    known={"enabled", "extra_fields"})
-            pv_data = api_dict(data or {}, "password_validation")
+            pv_data = _sub_section(data or {}, "password_validation", "auth", d)
             _apply(cfg.auth.password_validation, pv_data, "auth.password_validation", d,
                    known={"min_length", "require_uppercase", "require_lowercase",
                           "require_number", "require_special"})
-            jwt_data = api_dict(data or {}, "jwt")
+            jwt_data = _sub_section(data or {}, "jwt", "auth", d)
             _apply(cfg.auth.jwt, jwt_data, "auth.jwt", d,
                    known={"access_token_minutes", "refresh_token_days", "rotate_refresh",
                           "blacklist"})
             social = (data or {}).get("social") or {}
             if isinstance(social, dict):
                 for pname, pdata in social.items():
+                    pname = str(pname)
+                    if pdata is None:
+                        pdata = {}  # "github: ~" means "all defaults"
+                    if pname in SOCIAL_PROVIDER_ALIASES:
+                        real = SOCIAL_PROVIDER_ALIASES[pname]
+                        d.warning(f"social provider '{pname}' is called '{real}' in "
+                                  "django-allauth; using that", "auth.social")
+                        pname = real
                     if not isinstance(pdata, dict):
                         d.error(f"social provider '{pname}' must be a mapping", "auth.social")
                         continue
@@ -955,12 +1049,14 @@ def load_config(text: str | None = None, *, path: str = "m.yaml") -> tuple[Confi
             d.error("'models' must be a list of model mappings", "models")
         else:
             for i, rm in enumerate(raw_models):
-                cfg.models.append(_load_model(rm, f"models[{i}]", d))
+                model = _load_model(rm, f"models[{i}]", d)
+                if model.name:  # nameless entries are already reported
+                    cfg.models.append(model)
 
     # project hard requirement
     if not cfg.project.name:
         d.error("project.name is required (e.g. 'myblog')", "project")
-    elif not IDENT_RE.match(cfg.project.name) or not cfg.project.name.islower():
+    elif not is_identifier(cfg.project.name) or not cfg.project.name.islower():
         d.error(f"project.name '{cfg.project.name}' must be a lowercase python identifier",
                 "project")
 
@@ -969,23 +1065,20 @@ def load_config(text: str | None = None, *, path: str = "m.yaml") -> tuple[Confi
         d.error(f"database.engine '{cfg.database.engine}' invalid (postgresql | sqlite)",
                 "database.engine")
 
-    # default user model when auth on but not configured
-    if cfg.auth.enabled and cfg.models and cfg.auth.user_model not in {m.name for m in cfg.models}:
-        d.error(
-            f"auth.user_model '{cfg.auth.user_model}' does not match any model "
-            f"(models: {', '.join(m.name for m in cfg.models)})", "auth.user_model",
-        )
-
     _inject_user_fields(cfg, d)
     _analyze_features(cfg, d)
 
     _validate_auth(cfg, d)
+    assign_related_names(cfg, d)
     _validate_models(cfg, d)
     _validate_background_jobs(cfg, d)
+    run_checks(cfg, d)
 
     return cfg, d
 
 
-def api_dict(data: dict, key: str) -> dict:
+def _sub_section(data: dict, key: str, path: str, d: Diagnostics) -> dict:
     v = data.get(key)
+    if v is not None and not isinstance(v, dict):
+        d.error(f"'{key}' must be a mapping", f"{path}.{key}")
     return v if isinstance(v, dict) else {}

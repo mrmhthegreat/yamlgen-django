@@ -1,0 +1,51 @@
+site_name: yamlgen-django
+site_description: Generate a complete Django REST project from one YAML file
+site_author: Hassaan Ahmad
+site_url: https://mrmhthegreat.github.io/yamlgen-django/
+repo_url: https://github.com/mrmhthegreat/yamlgen-django
+repo_name: mrmhthegreat/yamlgen-django
+edit_uri: edit/main/docs/
+copyright: MIT License, Hassaan Ahmad and contributors
+
+theme:
+  name: material
+  font: false
+  features: [navigation.sections, navigation.footer, content.code.copy, search.suggest]
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: green
+      accent: green
+      toggle: {icon: material/weather-night, name: Dark mode}
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: green
+      accent: light green
+      toggle: {icon: material/weather-sunny, name: Light mode}
+
+nav:
+  - Home: index.md
+  - Getting started: getting-started.md
+  - Reference:
+      - Configuration: configuration.md
+      - Models and fields: models.md
+      - API and permissions: api.md
+      - Accounts and login: auth.md
+      - HTML pages: web.md
+      - Background jobs: jobs.md
+      - Command line: cli.md
+  - Going live: deployment.md
+  - Troubleshooting: troubleshooting.md
+  - Contributing: contributing.md
+  - Changelog: changelog.md
+
+markdown_extensions:
+  - admonition
+  - def_list
+  - toc: {permalink: true}
+  - pymdownx.highlight
+  - pymdownx.superfences
+  - pymdownx.snippets: {check_paths: true}
+
+validation:
+  links: {anchors: warn}

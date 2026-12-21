@@ -3,7 +3,7 @@
 Commands:
     gen      generate the Django project from m.yaml
     check    validate m.yaml without generating
-    init     write a documented starter m.yaml
+    init     write a starter m.yaml
     version  print the package version
 """
 
@@ -70,6 +70,9 @@ def gen(
 
     typer.secho(f"project '{cfg.project.name}' -> {result.root}", fg=typer.colors.GREEN)
     typer.echo(f"  {len(result.written)} file(s) written, {len(result.kept)} kept")
+    for path in result.outdated:
+        typer.secho(f"  note: {path.name} was kept but differs from what this m.yaml needs; "
+                    "compare it by hand or replace it with --force", fg=typer.colors.YELLOW)
     if not only:
         typer.echo("\nnext steps:")
         typer.echo(f"  cd {output.resolve() / cfg.project.dir}")
@@ -99,7 +102,7 @@ def check(
     if strict and diagnostics.warnings:
         typer.secho("--strict: warnings treated as errors.", fg=typer.colors.RED, err=True)
         raise typer.Exit(1)
-    typer.secho("m.yaml is valid" +
+    typer.secho(f"{config} is valid" +
                 (f" ({len(diagnostics.warnings)} warning(s))" if diagnostics.warnings else ""),
                 fg=typer.colors.GREEN)
 
@@ -109,15 +112,17 @@ def init(
     output: Path = typer.Option(Path("m.yaml"), "--output", "-o",
                                 help="Where to write the starter config."),
 ) -> None:
-    """Write the fully documented starter m.yaml."""
+    """Write a starter m.yaml."""
     if output.exists():
         typer.secho(f"error: {output} already exists", fg=typer.colors.RED, err=True)
         raise typer.Exit(2)
     starter = resources.files("yamlgen_django").joinpath("starter.yaml")
-    if not starter.is_file():
-        # source checkout fallback
-        starter = resources.files(__package__).joinpath("../../m.yaml")
-    output.write_text(starter.read_text(encoding="utf-8"), encoding="utf-8")
+    try:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(starter.read_text(encoding="utf-8"), encoding="utf-8")
+    except OSError as e:
+        typer.secho(f"error: cannot write {output}: {e}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(2)
     typer.secho(f"wrote {output} - prune it to your needs, then run "
                 f"'yamlgen-django gen --config {output}'", fg=typer.colors.GREEN)
 

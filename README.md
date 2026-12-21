@@ -1,50 +1,88 @@
 # yamlgen-django
 
-**YAML-driven Django REST API code generator** — the Django/Python flavor of
-[yaml-gen](https://github.com/mrmhthegreat/yaml-gen). One `m.yaml` in, a
-complete, runnable Django project out.
+[![CI](https://github.com/mrmhthegreat/yamlgen-django/actions/workflows/ci.yml/badge.svg)](https://github.com/mrmhthegreat/yamlgen-django/actions/workflows/ci.yml)
+[![Docs](https://github.com/mrmhthegreat/yamlgen-django/actions/workflows/docs.yml/badge.svg)](https://mrmhthegreat.github.io/yamlgen-django/)
+[![Release](https://img.shields.io/github/v/release/mrmhthegreat/yamlgen-django)](https://github.com/mrmhthegreat/yamlgen-django/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+Describe your data in one YAML file and get a complete Django project: models,
+REST API, authentication, permissions, admin, background jobs and optional HTML
+pages. The output is ordinary Django code that you own and can edit.
 
 ```
 m.yaml  ──►  yamlgen-django gen  ──►  Django 6.1 + DRF + allauth + Celery project
 ```
 
-What you get, generated from a single YAML file:
+**[Read the documentation](https://mrmhthegreat.github.io/yamlgen-django/)**
 
-| Generated | Details |
+## What you get
+
+| Part | Details |
 |---|---|
-| **Models** | Django ORM models with first-class **geo** (GeoDjango), **phone number**, enum, array, JSON, decimal, file/image, uuid, slug, email, URL fields |
-| **REST API** | DRF `ModelViewSet`s + django-filter FilterSets + search/ordering/pagination/throttling per model |
-| **Serializers** | per-model `serializer:` section: `type: model` / `type: hyperlinked` (url + `HyperlinkedRelatedField`), **nested sub-serialization** (`author: [id, name]` → nested object on read, `author_id` on write), `depth: N` |
-| **Web pages** | optional `web:` section per model — **simple HTML pages with class-based handlers** (list / detail / create / update / delete) + a home page and session `/login/` / `/logout/`; plain HTML, no JS framework, templates are yours to restyle |
-| **Auth** | [django-allauth](https://docs.allauth.org/) in **headless mode** (pure JSON: signup / login / email verification / password reset, **no HTML templates**) + **SimpleJWT** access/refresh tokens + `/api/auth/me/` |
-| **Permissions** | per-action tokens: `public`, `authenticated`, `staff`, `role:<name>`, `own` (ownership) — compiled to DRF permission classes on the API and to `LoginRequiredMixin` / role / owner mixins on the web pages |
-| **Background jobs** | **Celery** workers + **beat** schedules from YAML cron expressions — the Django-native replacement for the Go edition's cron registry + queue |
-| **Admin** | every model auto-registered in Django admin (with geo widgets when needed) |
-| **Project** | settings (env-driven, `.env` support without python-dotenv), urls, celery.py, asgi/wsgi, requirements.txt, .env.example, README (with response examples) |
+| **Models** | Text, numbers, dates, JSON, enums, files, phone numbers, PostgreSQL arrays and GeoDjango shapes; relations, timestamps, soft delete |
+| **REST API** | One viewset per model with filters, search, ordering, pagination and throttling |
+| **Accounts** | Custom user model, signup / login / email verification / password reset (django-allauth headless) and JWT |
+| **Permissions** | `public`, `authenticated`, `staff`, `role:<name>` and `own`, per action |
+| **HTML pages** | Optional list / detail / create / edit / delete pages in plain HTML |
+| **Background jobs** | Celery tasks with cron or interval schedules |
+| **Admin** | Every model registered, with map widgets for geo fields |
+
+The config is checked before anything is written. Mistakes are reported with the
+place they occur, for example:
+
+```
+ERROR   models[Post].api.ordering: api.ordering references unknown field 'created_at' (needs timestamps: true)
+```
 
 ## Install
 
+Python 3.11 or newer; the generated project needs Python 3.12 or newer.
+
 ```bash
-pip install yamlgen-django      # once published
-# or from a checkout:
-pip install -e .
+pip install git+https://github.com/mrmhthegreat/yamlgen-django.git
 ```
 
-Requires Python 3.11+.
+## Quick start
 
-## Quickstart
+Save this as `m.yaml`:
 
-```bash
-yamlgen-django init                     # writes a documented starter m.yaml
-# edit m.yaml: project, database, auth, models
-yamlgen-django check --config m.yaml     # validate only
-yamlgen-django gen --config m.yaml       # generate into <project.dir>/
+```yaml
+project: {name: myblog}
+database: {engine: sqlite}
+
+auth:
+  enabled: true
+  user_model: User
+  email_verification: none
+
+models:
+  - name: User
+    app: accounts
+    fields:
+      - {name: name, type: string, max_length: 150}
+
+  - name: Post
+    app: blog
+    timestamps: true
+    fields:
+      - {name: title, type: string, max_length: 200}
+      - {name: status, type: enum, choices: [draft, published], default: draft}
+    relations:
+      - {name: author, type: belongs_to, model: User}
+    api:
+      auth: public
+      permissions: {create: authenticated, update: own, partial_update: own, destroy: own}
+      filters: [status, author]
+      search_fields: [title]
+    web: {enabled: true}
 ```
 
-Then, in the generated project:
+Generate the project and run it:
 
 ```bash
+yamlgen-django gen
 cd backend
+python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env
 python manage.py makemigrations
@@ -53,167 +91,41 @@ python manage.py createsuperuser
 python manage.py runserver
 ```
 
-Admin: http://localhost:8000/admin/ · API: http://localhost:8000/api/
-Health: `GET /api/health/`
+- API: <http://localhost:8000/api/posts/>
+- Pages: <http://localhost:8000/posts/>
+- Admin: <http://localhost:8000/admin/>
 
-## The m.yaml file
+`yamlgen-django init` writes a larger starter file. [`m.yaml`](m.yaml) in this
+repository is a complete example with every option explained in comments, and
+[`examples/sqlite_local.yaml`](examples/sqlite_local.yaml) is the same idea for SQLite.
 
-The repo root ships a **master `m.yaml` that is both a valid config and the
-full documentation** — every option annotated `[C]`ompulsory / `[O]ptional /
-[D]efault / `!` warning / `[?]` conditional — the same style as the Go
-edition. Highlights:
+## Commands
 
-```yaml
-project: {name: blogapi, dir: backend}
-
-auth:
-  enabled: true
-  user_model: User          # your custom user model, generated too
-  login_by: email           # email | username | email_or_username
-  jwt: {access_token_minutes: 30, refresh_token_days: 7}
-
-models:
-  - name: Post
-    app: blog
-    timestamps: true
-    soft_delete: {enabled: true, include_restore: true}
-    fields:
-      - {name: title, type: string, max_length: 200, min_length: 3}
-      - {name: status, type: enum, choices: [draft, published], default: draft}
-      - {name: tags, type: array, items: string, nullable: true}
-      - {name: phone, type: phone_number, nullable: true}   # E.164 validated
-      - {name: location, type: point, nullable: true}        # GeoDjango
-    relations:
-      - {name: author, type: belongs_to, model: User, on_delete: CASCADE, related_name: posts}
-    serializer:            # serializer type + sub-serialization
-      nested:
-        author: [id, name] # read: "author": {"id": 1, "name": "Ada"}
-      # type: hyperlinked   # or: HyperlinkedModelSerializer + url field
-    api:
-      base_path: /api/posts
-      auth: public
-      permissions:
-        create: authenticated, role:editor
-        destroy: role:admin
-      own_records: false
-      filters: [status, author, published_at]
-      search_fields: [title, content]
-      ordering: [created_at]
-      throttle: 1000/day
-    web:                  # simple HTML pages (class-based handlers)
-      enabled: true       # /posts, /posts/new/, /posts/<id>/edit/, …
-      auth: authenticated
-      permissions: {list: public, detail: public, delete: role:admin}
-      paginate_by: 20
-```
-
-### Serializer types (what the API returns)
-
-```yaml
-serializer:
-  type: model          # default: relations as primary keys -> "category": 3
-  # type: hyperlinked  # -> "url": "/api/posts/1/", "category": "/api/categories/3/"
-  nested:              # sub-serialization per relation
-    author: [id, name] # read:  "author": {"id": 1, "name": "Ada"}
-                       # write: "author_id": 1 (or "reviewers_ids": [1, 2] for m2m)
-  depth: 2             # DRF Meta.depth nested read (whole-model alternative)
-```
-
-Every generated project README includes an example JSON response per model.
-
-### Web pages (class-based handlers)
-
-`web: {enabled: true}` per model generates five **class-based handlers** —
-`ListView`, `DetailView`, `CreateView`, `UpdateView`, `DeleteView` — plus a
-`ModelForm`, URL wiring and four plain-HTML templates per model:
-`/posts/`, `/posts/new/`, `/posts/<id>/`, `/posts/<id>/edit/`,
-`/posts/<id>/delete/`. A home page and session login/logout pages come along
-for the ride (allauth stays API-only). Page auth uses the same tokens as the
-API — `public` / `authenticated` / `staff` / `role:<name>` / `own` —
-per page via `web.permissions`. Soft delete is honoured by the delete page;
-the auto user FK (e.g. `author`) is set from the logged-in user on create.
-
-### Serializer types (what the API returns)
-
-```yaml
-serializer:
-  type: model          # default: relations as primary keys -> "category": 3
-  # type: hyperlinked  # -> "url": "/api/posts/1/", "category": "/api/categories/3/"
-  nested:              # sub-serialization per relation
-    author: [id, name] # read:  "author": {"id": 1, "name": "Ada"}
-                       # write: "author_id": 1 ("reviewers_ids": [1, 2] for m2m)
-  depth: 2             # DRF Meta.depth nested read (whole-model alternative)
-```
-
-Every generated project README includes an example JSON response per model.
-
-### Web pages (class-based handlers)
-
-`web: {enabled: true}` per model generates five **class-based handlers**:
-`ListView`, `DetailView`, `CreateView`, `UpdateView`, `DeleteView` - plus a
-`ModelForm`, URL wiring and four plain-HTML templates per model: `/posts/`,
-`/posts/new/`, `/posts/<id>/`, `/posts/<id>/edit/`, `/posts/<id>/delete/`.
-A home page and session login/logout pages come along for the ride (allauth
-stays API-only). Page auth uses the same tokens as the API -
-`public` / `authenticated` / `staff` / `role:<name>` / `own` - per page via
-`web.permissions`. Soft delete is honoured by the delete page; the auto user
-FK (e.g. `author`) is set from the logged-in user on create.
-
-### Field types
-
-`string` `text` `slug` `email` `url` `uuid` `ip` · `int` `smallint` `bigint`
-`positive_int` `positive_smallint` `float` `decimal` `bool` · `date` `datetime`
-`time` `duration` · `json` `enum` `array` (Postgres) · **`phone_number`** ·
-**`point` `linestring` `polygon` `multipoint` `multilinestring`
-`multipolygon` `geometrycollection` `geometry`** · `file` `image`
-
-Pointer-style nullable syntax from the Go edition works too: `type: "*string"`
-= `string` + `nullable: true`.
-
-### Go edition → Django edition map
-
-| Go (yaml-gen) | Django (yamlgen-django) |
+| Command | What it does |
 |---|---|
-| chi / fiber / gin framework switch | fixed: Django + DRF |
-| sqlc + SQL + DTO/response layers | Django ORM + ModelSerializer |
-| custom JWT + token handlers | SimpleJWT |
-| login/signup/verify/reset handlers | django-allauth headless |
-| RBAC matrix + permissions.yaml | DRF permission tokens (`role:`, `own`, `staff`) + Django groups |
-| cron registry + queue workers | Celery + beat (cron strings parsed to `crontab`) |
-| web dashboard block | `web:` section: class-based HTML handlers + plain templates (plus Django admin) |
-| i18n / template_engine / static_files | Django built-ins (out of scope) |
-| chat / fcm / imap / sse / websocket / payment / seo / storage providers | out of scope in v1 (planned: Channels) |
-| `--dto-only` etc. layer flags | `--only models\|serializers\|views\|filters\|admin\|urls\|tasks\|settings\|web` |
-| gofmt / goimports postgen | deterministic output, no formatter needed |
+| `yamlgen-django init` | Write a starter `m.yaml` |
+| `yamlgen-django check` | Check the config without generating |
+| `yamlgen-django gen` | Check, then generate |
+| `yamlgen-django version` | Print the version |
 
-## CLI reference
+`gen` takes `--config`, `--output`, `--only LAYER`, `--strict` and `--force`.
 
-```
-yamlgen-django gen     --config m.yaml [--output DIR] [--only LAYER] [--force] [--strict]
-yamlgen-django check   --config m.yaml [--strict]
-yamlgen-django init    [--output m.yaml]
-yamlgen-django version
-```
+> **Running `gen` again overwrites the generated Python and HTML files.** Migrations,
+> `.env`, `.env.example` and `requirements.txt` are kept. Commit your project first, so
+> you can review the changes and keep your own edits.
 
-`gen` regenerates cleanly: **migrations, `.env` and `requirements.txt` are
-never overwritten**, so your edits survive a re-run.
-
-## Geo databases
-
-* PostgreSQL: install PostGIS, then `CREATE EXTENSION IF NOT EXISTS postgis;`
-  (GeoDjango + `rest_framework_gis` are wired automatically when any geo
-  field is present).
-* SQLite: `sudo apt install libsqlite3-mod-spatialite` (local dev only);
-  set `SPATIALITE_LIBRARY_PATH` if the library is not on the loader path.
-
-## Development
+## Contributing
 
 ```bash
+git clone https://github.com/mrmhthegreat/yamlgen-django.git
+cd yamlgen-django
+pip install --upgrade pip
 pip install -e . --group dev
-pytest            # config + generator tests
-pytest -m smoke   # generates a project and runs check/makemigrations/migrate
+pytest
 ```
 
-## License
+See [contributing](docs/contributing.md) for the release process.
 
-MIT — same as the original yaml-gen.
+## Author and license
+
+Made by Hassaan Ahmad (<mrmhthegreat@gmail.com>). Released under the [MIT license](LICENSE).

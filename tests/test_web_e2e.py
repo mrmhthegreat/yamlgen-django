@@ -13,9 +13,6 @@ host (no SpatiaLite needed). It covers:
 
 from __future__ import annotations
 
-import textwrap
-from pathlib import Path
-
 import pytest
 from conftest import run_py
 

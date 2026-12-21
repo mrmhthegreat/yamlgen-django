@@ -5,10 +5,10 @@ list / detail / create / update / delete pages. The HTML lives in
 templates/{{ app.app }}/ - restyle freely, handlers stay the same.
 """
 {% if app.web_login_any %}from django.contrib.auth.mixins import LoginRequiredMixin
-{% endif %}{% if app.web_staff_any %}from django.contrib.auth.mixins import StaffRequiredMixin
-{% endif %}{% if app.web_test_any %}from django.contrib.auth.mixins import UserPassesTestMixin
+{% endif %}{% if app.web_test_any or app.web_staff_any %}from django.contrib.auth.mixins import UserPassesTestMixin
 {% endif %}from django.contrib import messages
 from django.contrib.messages.views import SuccessMessageMixin
+from django.db.models import ProtectedError, RestrictedError
 from django.http import HttpResponseRedirect
 from django.urls import reverse_lazy
 from django.views import generic
@@ -18,7 +18,13 @@ from .forms import (
 {% endfor %})
 from .models import (
 {% for m in app.web_models %}    {{ m.name }},
-{% endfor %}){% for r in app.web_roles %}
+{% endfor %}){% if app.web_staff_any %}
+
+class StaffRequiredMixin(LoginRequiredMixin, UserPassesTestMixin):
+    """web 'staff' - users with is_staff."""
+
+    def test_func(self):
+        return self.request.user.is_staff{% endif %}{% for r in app.web_roles %}
 
 class {{ r.class_name }}(LoginRequiredMixin, UserPassesTestMixin):
     """web role:{{ r.name }} - the user's 'role' field or a group named '{{ r.name }}'."""
@@ -26,8 +32,8 @@ class {{ r.class_name }}(LoginRequiredMixin, UserPassesTestMixin):
     def test_func(self):
         user = self.request.user
         return (
-            getattr(user, "role", None) == "{{ r.name }}"
-            or user.groups.filter(name="{{ r.name }}").exists()
+            getattr(user, "role", None) == {{ r.name | tojson }}
+            or user.groups.filter(name={{ r.name | tojson }}).exists()
         ){% endfor %}{% for m in app.web_models %}{% if m.web.uses_own %}
 
 class {{ m.name }}OwnerRequiredMixin(LoginRequiredMixin, UserPassesTestMixin):
@@ -107,7 +113,13 @@ class {{ m.name }}DeleteView({% for b in m.web.mixins["delete"] %}{{ b }}, {% en
 {% if m.web.soft_delete %}
         # soft delete (deleted_at) instead of a hard DELETE - m.yaml soft_delete
         self.object.soft_delete()
-{% else %}        self.object.delete()
+{% else %}
+        try:
+            self.object.delete()
+        except (ProtectedError, RestrictedError):
+            messages.error(self.request, "{{ m.name }} is still in use and cannot be deleted.")
+            return HttpResponseRedirect(
+                str(reverse_lazy("{{ m.snake }}_detail", kwargs={"pk": self.object.pk})))
 {% endif %}        messages.success(self.request, "{{ m.name }} deleted.")
         return HttpResponseRedirect(str(self.success_url))
 

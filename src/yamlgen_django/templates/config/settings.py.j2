@@ -8,6 +8,8 @@ import os
 from datetime import timedelta
 from pathlib import Path
 
+from django.core.exceptions import ImproperlyConfigured
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 
@@ -48,9 +50,13 @@ def _env_list(name: str, default: str = "") -> list[str]:
 # ---------------------------------------------------------------------------
 # core
 # ---------------------------------------------------------------------------
-SECRET_KEY = _env("{{ project.secret_key_env }}", "django-insecure-dev-key-change-me")
 DEBUG = _env_bool("{{ project.debug_env }}", True)
-ALLOWED_HOSTS = _env_list("{{ project.allowed_hosts_env }}", "*")
+SECRET_KEY = _env("{{ project.secret_key_env }}", "django-insecure-dev-key-change-me")
+if not DEBUG and SECRET_KEY in ("", "django-insecure-dev-key-change-me", "change-me-in-production"):
+    raise ImproperlyConfigured("Set {{ project.secret_key_env }} to a long random value in production.")
+ALLOWED_HOSTS = _env_list("{{ project.allowed_hosts_env }}", "*" if DEBUG else "")
+# e.g. https://example.com - needed for the admin and HTML forms behind HTTPS
+CSRF_TRUSTED_ORIGINS = _env_list("CSRF_TRUSTED_ORIGINS")
 
 INSTALLED_APPS = [
     "django.contrib.admin",
@@ -144,7 +150,7 @@ DATABASES = {
 }
 {% if uses_gis and database.engine == "sqlite" %}
 
-SPATIALITE_LIBRARY_PATH = _env("SPATIALITE_LIBRARY_PATH", "{{ database.spatialite_library }}")
+SPATIALITE_LIBRARY_PATH = _env("SPATIALITE_LIBRARY_PATH", {{ database.spatialite_library | tojson }})
 {% endif %}
 
 {% if auth.enabled %}
@@ -176,6 +182,9 @@ ACCOUNT_EMAIL_VERIFICATION = "{{ auth.email_verification }}"
 {% if auth.login_by == "email" %}
 ACCOUNT_USER_MODEL_USERNAME_FIELD = None  # email-only custom user model
 {% endif %}
+{% if not user_has_email %}
+ACCOUNT_USER_MODEL_EMAIL_FIELD = None  # username-only custom user model
+{% endif %}
 {% if auth.login_by == "email" %}
 ACCOUNT_LOGIN_METHODS = {"email"}
 {% elif auth.login_by == "username" %}
@@ -184,17 +193,23 @@ ACCOUNT_LOGIN_METHODS = {"username"}
 ACCOUNT_LOGIN_METHODS = {"email", "username"}
 {% endif %}
 {% if auth.registration.enabled %}ACCOUNT_SIGNUP_FIELDS = [
-{% if auth.login_by != "username" %}    "email*",
+{% if auth.login_by != "username" or auth.email_verification == "mandatory" %}    "email*",
+{% elif user_has_email %}    "email",
 {% endif %}{% if auth.login_by != "email" %}    "username*",
 {% endif %}    "password1*",
     "password2*",
-{% for f in (auth.registration.extra_fields or []) %}    "{{ f }}",
-{% endfor %}]
+]
+{% if signup_extra_fields %}
+# extra signup fields (m.yaml auth.registration.extra_fields)
+ACCOUNT_SIGNUP_FORM_CLASS = "apps.core.signup.SignupForm"
+ACCOUNT_ADAPTER = "apps.core.signup.AccountAdapter"
+{% endif %}
 {% else %}
 # signup fields must match the login method even when signup is disabled
 ACCOUNT_SIGNUP_ENABLED = False
 ACCOUNT_SIGNUP_FIELDS = [
-{% if auth.login_by != "username" %}    "email*",
+{% if auth.login_by != "username" or auth.email_verification == "mandatory" %}    "email*",
+{% elif user_has_email %}    "email",
 {% endif %}{% if auth.login_by != "email" %}    "username*",
 {% endif %}    "password1*",
     "password2*",
@@ -223,9 +238,18 @@ AUTH_PASSWORD_VALIDATORS = [
         "NAME": "django.contrib.auth.password_validation.MinimumLengthValidator",
         "OPTIONS": {"min_length": {{ auth.password_validation.min_length }}},
     },
-{% if auth.password_validation.require_uppercase %}    {"NAME": "django.contrib.auth.password_validation.CommonPasswordValidator"},
-{% endif %}{% if auth.password_validation.require_number %}    {"NAME": "django.contrib.auth.password_validation.NumericPasswordValidator"},
-{% endif %}]
+    {"NAME": "django.contrib.auth.password_validation.CommonPasswordValidator"},
+    {"NAME": "django.contrib.auth.password_validation.NumericPasswordValidator"},
+    {
+        "NAME": "apps.core.validators.CharacterClassValidator",
+        "OPTIONS": {
+            "uppercase": {{ auth.password_validation.require_uppercase }},
+            "lowercase": {{ auth.password_validation.require_lowercase }},
+            "number": {{ auth.password_validation.require_number }},
+            "special": {{ auth.password_validation.require_special }},
+        },
+    },
+]
 
 {% if auth.enabled %}
 # ---------------------------------------------------------------------------
@@ -240,6 +264,7 @@ REST_FRAMEWORK = {
     "DEFAULT_FILTER_BACKENDS": ("django_filters.rest_framework.DjangoFilterBackend",),
     "DEFAULT_PAGINATION_CLASS": "apps.core.pagination.DefaultPagination",
     "PAGE_SIZE": {{ api.pagination.page_size }},
+    "EXCEPTION_HANDLER": "apps.core.exceptions.exception_handler",
     "DEFAULT_RENDERER_CLASSES": ("rest_framework.renderers.JSONRenderer",),
 {% if api.throttling.enabled %}    "DEFAULT_THROTTLE_CLASSES": (
         "rest_framework.throttling.AnonRateThrottle",
@@ -258,6 +283,8 @@ SIMPLE_JWT = {
     "ROTATE_REFRESH_TOKENS": {{ "True" if auth.jwt.rotate_refresh else "False" }},
     "BLACKLIST_AFTER_ROTATION": {{ "True" if auth.jwt.blacklist else "False" }},
     "UPDATE_LAST_LOGIN": True,
+{% if auth.email_verification == "mandatory" %}    "TOKEN_OBTAIN_SERIALIZER": "apps.core.tokens.VerifiedTokenObtainPairSerializer",
+{% endif %}
 }
 {% else %}
 # ---------------------------------------------------------------------------
@@ -268,6 +295,7 @@ REST_FRAMEWORK = {
     "DEFAULT_FILTER_BACKENDS": ("django_filters.rest_framework.DjangoFilterBackend",),
     "DEFAULT_PAGINATION_CLASS": "apps.core.pagination.DefaultPagination",
     "PAGE_SIZE": {{ api.pagination.page_size }},
+    "EXCEPTION_HANDLER": "apps.core.exceptions.exception_handler",
     "DEFAULT_RENDERER_CLASSES": ("rest_framework.renderers.JSONRenderer",),
 {% if api.throttling.enabled %}    "DEFAULT_THROTTLE_CLASSES": (
         "rest_framework.throttling.AnonRateThrottle",
@@ -314,11 +342,11 @@ CORS_ALLOW_ALL_ORIGINS = True  # DEV ONLY - never enable in production
 # ---------------------------------------------------------------------------
 EMAIL_BACKEND = "django.core.mail.backends.smtp.EmailBackend"
 EMAIL_HOST = _env("{{ email.host_env }}", "localhost")
-EMAIL_PORT = _env("{{ email.port_env }}", "587")
+EMAIL_PORT = int(_env("{{ email.port_env }}", "587"))
 EMAIL_HOST_USER = _env("{{ email.user_env }}", "")
 EMAIL_HOST_PASSWORD = _env("{{ email.password_env }}", "")
 EMAIL_USE_TLS = {{ "True" if email.use_tls else "False" }}
-DEFAULT_FROM_EMAIL = "{{ email.from_email }}"
+DEFAULT_FROM_EMAIL = {{ email.from_email | tojson }}
 {% else %}
 # ---------------------------------------------------------------------------
 # email: console backend while DEBUG, SMTP in production
@@ -329,7 +357,7 @@ EMAIL_BACKEND = (
     else "django.core.mail.backends.smtp.EmailBackend"
 )
 EMAIL_HOST = _env("EMAIL_HOST", "localhost")
-EMAIL_PORT = _env("EMAIL_PORT", "587")
+EMAIL_PORT = int(_env("EMAIL_PORT", "587"))
 EMAIL_HOST_USER = _env("EMAIL_USER", "")
 EMAIL_HOST_PASSWORD = _env("EMAIL_PASSWORD", "")
 EMAIL_USE_TLS = True

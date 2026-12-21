@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import py_compile
-import re
 from pathlib import Path
 
 import pytest
@@ -146,7 +145,7 @@ def test_geo_serializer_fields(tmp_path):
     result = _generate(EXAMPLES / "sqlite_local.yaml", tmp_path)
     ser = (result.root / "apps/accounts/serializers.py").read_text()
     assert "from rest_framework_gis.fields import GeometryField" in ser
-    assert "location = GeometryField()" in ser
+    assert "location = GeometryField(required=False, allow_null=True)" in ser
     models = (result.root / "apps/accounts/models.py").read_text()
     assert "from django.contrib.gis.db import models as gis_models" in models
     assert "gis_models.PointField" in models
@@ -156,7 +155,7 @@ def test_phone_fields(tmp_path):
     result = _generate(EXAMPLES / "sqlite_local.yaml", tmp_path)
     ser = (result.root / "apps/accounts/serializers.py").read_text()
     assert "from phonenumber_field.serializerfields import PhoneNumberField" in ser
-    assert "phone = PhoneNumberField()" in ser
+    assert "phone = PhoneNumberField(required=False, allow_null=True, allow_blank=True)" in ser
 
 
 def test_role_permission_classes(tmp_path):

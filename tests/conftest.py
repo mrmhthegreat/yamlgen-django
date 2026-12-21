@@ -24,6 +24,8 @@ def load():
 
 
 def minimal_cfg(models_yaml: str = "", auth: str = "enabled: false") -> str:
+    models_yaml = models_yaml or (
+        "  - name: Thing\n    fields:\n      - {name: title, type: string}")
     return f"""
 project:
   name: mysite
@@ -35,7 +37,7 @@ auth:
   {auth}
 
 models:
-{models_yaml or "  - name: Thing\n    fields:\n      - {name: title, type: string}"} 
+{models_yaml}
 """
 
 

@@ -29,7 +29,7 @@ class ValidationError(ConfigError):
 
 @dataclass
 class Diagnostic:
-    level: str  # "error" | "warning"
+    level: str  # "error" | "warning" | "note"
     message: str
     path: str
 
@@ -50,6 +50,10 @@ class Diagnostics:
 
     def warning(self, message: str, path: str = "") -> None:
         self.items.append(Diagnostic("warning", message, path))
+
+    def note(self, message: str, path: str = "") -> None:
+        """Worth knowing, but nothing to fix (``--strict`` ignores notes)."""
+        self.items.append(Diagnostic("note", message, path))
 
     # -- reporting ---------------------------------------------------------
     @property
@@ -77,6 +81,9 @@ class Diagnostics:
             lines.append(f"ERROR   {d.path}: {d.message}" if d.path else f"ERROR   {d.message}")
         for d in self.warnings:
             lines.append(f"warning {d.path}: {d.message}" if d.path else f"warning {d.message}")
+        for d in self.items:
+            if d.level == "note":
+                lines.append(f"note    {d.path}: {d.message}" if d.path else f"note    {d.message}")
         return "\n".join(lines)
 
     def merge(self, other: "Diagnostics") -> None:

@@ -7,13 +7,17 @@ from rest_framework import permissions
 {% for r in roles %}
 
 class {{ r.class_name }}(permissions.BasePermission):
-    """role:{{ r.name }} - via the user's '{{ r.field }}' field."""
+    """role:{{ r.name }} - {% if r.via_field %}via the user's '{{ r.field }}' field{% else %}members of the '{{ r.name }}' group{% endif %}."""
 
     def has_permission(self, request, view):
         user = request.user
         if not (user and user.is_authenticated):
             return False
-        return getattr(user, "{{ r.field }}", None) == "{{ r.name }}"
+{% if r.via_field %}
+        return getattr(user, "{{ r.field }}", None) == {{ r.name | tojson }}
+{% else %}
+        return user.groups.filter(name={{ r.name | tojson }}).exists()
+{% endif %}
 {% endfor %}
 
 class OwnRecord(permissions.BasePermission):

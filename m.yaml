@@ -14,7 +14,7 @@
 #        python manage.py makemigrations && python manage.py migrate
 #
 #  GENERATED STACK (latest stable, verified together):
-#     Django 6.1 LTS-line · Django REST Framework · django-allauth (headless
+#     Django 6.1 · Django REST Framework · django-allauth (headless
 #     API mode, no HTML) · SimpleJWT · django-filter · Celery + beat ·
 #     GeoDjango (PostGIS/SpatiaLite) · django-phonenumber-field · Django admin
 #
@@ -110,7 +110,7 @@ auth:                           # ─── allauth (headless) + SimpleJWT ─�
     require_lowercase: true      # [?] [D true]
     require_number: true         # [?] [D true]
     # require_special: true      # [?] [D false]
-  groups: [admin, editor, viewer]  # [?] seeded as Django groups (data migration)
+  groups: [admin, editor, viewer]  # [?] seeded as Django groups after migrate
   jwt:                           # [?] SimpleJWT settings
     access_token_minutes: 30     # [?] [D 30]
     refresh_token_days: 7        # [?] [D 7]
@@ -195,8 +195,9 @@ background_jobs:                # ─── Celery workers + beat scheduler ─�
 #            permissions: per-action {list, retrieve, create, update,
 #                  partial_update, destroy} overrides
 #            own_records: scope list/retrieve/update/destroy to the owner
+#                  (staff still see every row)
 #            filters: [field list → DjangoFilterBackend]
-#            search_fields: [→ SearchFilter ?q=]
+#            search_fields: [→ SearchFilter ?search=]
 #            ordering: [→ OrderingFilter ?ordering=]
 #            pagination / page_size (per model override) · throttle: "500/day"
 #

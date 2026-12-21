@@ -6,14 +6,18 @@ Class family comes from each model's m.yaml ``serializer:`` section:
   nested: <rel>:     -> sub-serializer for reads + <rel>_id/<rel>_ids on write
 """
 from rest_framework import serializers
-{% if app.ser_gis %}from rest_framework_gis.fields import GeometryField
+{% if app.ser_unique %}from rest_framework.validators import UniqueValidator
+{% endif %}{% if app.ser_gis %}from rest_framework_gis.fields import GeometryField
 {% endif %}{% if app.ser_phone %}from phonenumber_field.serializerfields import PhoneNumberField
+{% endif %}
+{% if app.ser_depth %}
+from apps.core.serializers import SafeNestedMixin
 {% endif %}
 from .models import (
 {% for m in app.models %}    {{ m.name }},
 {% endfor %}){{ app.ser_cross_imports }}
 
-{% for m in app.api_models %}{% for n in m.serializer.nested %}
+{% for m in app.serializer_models %}{% for n in m.serializer.nested %}
 class {{ n.class_name }}(serializers.ModelSerializer):
     """Nested (sub) serializer for {{ m.name }}.{{ n.rel }} (serializer.nested)."""
 
@@ -21,20 +25,22 @@ class {{ n.class_name }}(serializers.ModelSerializer):
         model = {{ n.target }}
         fields = {{ n.fields | tojson }}
 {% endfor %}{% endfor %}
-{% for m in app.api_models %}
-class {{ m.name }}Serializer({% if m.is_user_model %}serializers.ModelSerializer{% elif m.serializer.hyperlinked %}serializers.HyperlinkedModelSerializer{% else %}serializers.ModelSerializer{% endif %}):
+{% for m in app.serializer_models %}
+class {{ m.name }}Serializer({% if m.serializer.depth %}SafeNestedMixin, {% endif %}{% if m.is_user_model %}serializers.ModelSerializer{% elif m.serializer.hyperlinked %}serializers.HyperlinkedModelSerializer{% else %}serializers.ModelSerializer{% endif %}):
     """{{ m.name }} - {% if m.is_user_model %}safe profile fields (password / is_staff never serialized){% elif m.serializer.hyperlinked %}hyperlinked serializer ({{ m.app }}:{{ m.snake }}-detail){% else %}full CRUD serializer{% if m.serializer.nested %} with nested relations{% endif %}{% endif %}."""
 {% for sf in m.serializer_fields %}{% if sf.explicit %}    {{ sf.name }} = {{ sf.explicit }}
 {% endif %}{% endfor %}{% if m.serializer.hyperlinked %}    url = serializers.HyperlinkedIdentityField(view_name="{{ m.app }}:{{ m.snake }}-detail")
 {% endif %}{% for n in m.serializer.nested %}    {{ n.rel }} = {{ n.class_name }}(many={{ "True" if n.many else "False" }}, read_only=True)
-{% if not n.auto_user %}    {{ n.write_name }} = serializers.PrimaryKeyRelatedField(source="{{ n.rel }}", queryset={{ n.target }}.objects.all(), many={{ "True" if n.many else "False" }}, write_only=True{% if not n.required %}, required=False{% endif %})
-{% endif %}{% endfor %}{% for h in m.serializer.hyper_rel %}    {{ h.name }} = serializers.HyperlinkedRelatedField(view_name="{{ h.target_app }}:{{ h.target_snake }}-detail"{% if h.auto_user %}, read_only=True{% else %}, queryset={{ h.target }}.objects.all(){% if h.many %}, many=True{% endif %}{% if h.nullable %}, required=False{% endif %}{% endif %})
+{% if not n.auto_user %}    {{ n.write_name }} = serializers.PrimaryKeyRelatedField(source="{{ n.rel }}", queryset={{ n.target }}.objects.all(), many={{ "True" if n.many else "False" }}, write_only=True{% if not n.required %}, required=False{% endif %}{% if n.nullable %}, allow_null=True{% endif %})
+{% endif %}{% endfor %}{% for h in m.serializer.hyper_rel %}    {{ h.name }} = serializers.HyperlinkedRelatedField(view_name="{{ h.target_app }}:{{ h.target_snake }}-detail"{% if h.auto_user %}, read_only=True{% else %}, queryset={{ h.target }}.objects.all(){% if h.many %}, many=True, required=False{% elif h.nullable %}, required=False, allow_null=True{% endif %}{% endif %})
 {% endfor %}
 
     class Meta:
         model = {{ m.name }}
 {% if m.is_user_model %}        fields = {{ m.user_serializer_fields | tojson }}
-        read_only_fields = [{{ m.username_field | tojson }}, "date_joined"]
+        read_only_fields = {{ m.user_read_only_fields | tojson }}
+{% if m.user_extra_kwargs %}        extra_kwargs = {{ m.user_extra_kwargs | tojson_pyd }}
+{% endif %}
 {% else %}        fields = {{ m.serializer_all_fields | tojson }}
         read_only_fields = [{% for sf in m.serializer_fields %}{% if sf.extra == "read_only" %}"{{ sf.name }}", {% endif %}{% endfor %}]
 {% if m.serializer.depth %}        depth = {{ m.serializer.depth }}

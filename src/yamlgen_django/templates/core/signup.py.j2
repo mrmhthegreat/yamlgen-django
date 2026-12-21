@@ -1,0 +1,25 @@
+"""Extra signup fields (m.yaml auth.registration.extra_fields)."""
+from allauth.account.adapter import DefaultAccountAdapter
+from django import forms
+from django.contrib.auth import get_user_model
+
+EXTRA_FIELDS = {{ signup_extra_fields | tojson }}
+
+
+class SignupForm(forms.Form):
+    """Adds the extra user fields to the allauth signup form / JSON input."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields.update(forms.fields_for_model(get_user_model(), fields=EXTRA_FIELDS))
+
+    def signup(self, request, user):
+        """Nothing left to do: AccountAdapter has saved the values already."""
+
+
+class AccountAdapter(DefaultAccountAdapter):
+    def save_user(self, request, user, form, commit=True):
+        for name in EXTRA_FIELDS:
+            if name in form.cleaned_data:
+                setattr(user, name, form.cleaned_data[name])
+        return super().save_user(request, user, form, commit)

@@ -4,12 +4,12 @@ build-backend = "hatchling.build"
 
 [project]
 name = "yamlgen-django"
-version = "0.2.0"
-description = "YAML-driven Django REST API code generator - Django flavor of yaml-gen"
+dynamic = ["version"]
+description = "Generate a complete Django REST project (DRF, allauth, JWT, Celery, GeoDjango, HTML pages) from one YAML file"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
-authors = [{ name = "yaml-gen contributors" }]
+authors = [{ name = "Hassaan Ahmad", email = "mrmhthegreat@gmail.com" }]
 keywords = ["django", "drf", "generator", "scaffold", "yaml", "code-generation", "allauth", "celery", "geodjango"]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -21,6 +21,7 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Software Development :: Code Generators",
 ]
 dependencies = [
@@ -30,31 +31,39 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/mrmhthegreat/yaml-gen"
-Source = "https://github.com/mrmhthegreat/yaml-gen"
+Homepage = "https://github.com/mrmhthegreat/yamlgen-django"
+Documentation = "https://mrmhthegreat.github.io/yamlgen-django/"
+Source = "https://github.com/mrmhthegreat/yamlgen-django"
+Issues = "https://github.com/mrmhthegreat/yamlgen-django/issues"
+Changelog = "https://github.com/mrmhthegreat/yamlgen-django/blob/main/CHANGELOG.md"
 
 [project.scripts]
 yamlgen-django = "yamlgen_django.cli:app"
+
+[tool.hatch.version]
+path = "src/yamlgen_django/__init__.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/yamlgen_django"]
 
 [tool.hatch.build.targets.sdist]
-include = ["/src", "/tests", "/README.md", "/m.yaml"]
+include = ["/src", "/tests", "/examples", "/README.md", "/CHANGELOG.md", "/LICENSE", "/m.yaml"]
 
 [dependency-groups]
+test = ["pytest>=8.0"]
+docs = ["mkdocs-material>=9.6,<10"]
+# needs Python 3.12+ because Django 6 does
 dev = [
-    "pytest>=8.0",
+    { include-group = "test" },
     "django>=6.1,<6.2",
     "djangorestframework",
-    "django-allauth",
+    "django-allauth[socialaccount]",
     "djangorestframework-simplejwt",
     "django-filter",
     "django-phonenumber-field",
     "phonenumbers",
     "django-cors-headers",
     "celery[redis]",
-    "django-celery-beat",
     "djangorestframework-gis",
     "Pillow",
     "psycopg[binary]",

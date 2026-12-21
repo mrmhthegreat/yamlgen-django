@@ -20,14 +20,16 @@ views, filters, admin, urls, tasks, settings, web).
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field as dc_field
 from pathlib import Path
 
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
-from .context import project_context
+from .context import project_context, web_role_mixin
 from .cronexpr import cron_args
-from .generator import TEMPLATES_DIR, normalize_py
+from .generator import TEMPLATES_DIR, Writer, normalize_py
+from .naming import camel
 from .schema import Config
 from . import webui
 
@@ -47,11 +49,16 @@ _LAYER_FILTERS = {
 }
 
 
+CORE_SUPPORT = {"apps/core/exceptions.py", "apps/core/validators.py",
+                "apps/core/tokens.py", "apps/core/signup.py"}
+
+
 @dataclass
 class GenResult:
     root: Path
     written: list[Path] = dc_field(default_factory=list)
     kept: list[Path] = dc_field(default_factory=list)
+    outdated: list[Path] = dc_field(default_factory=list)  # kept, but m.yaml needs new content
     log: list[str] = dc_field(default_factory=list)
 
 
@@ -82,12 +89,17 @@ def _trim_api(base_path: str) -> str:
 _ENV.filters["trim_api"] = _trim_api
 
 
+def _docstr(value) -> str:
+    """Make user text safe inside a triple-quoted docstring."""
+    text = str(value).replace("\\", "\\\\").replace('"""', "'''")
+    return text + " " if text.endswith('"') else text
+
+
+_ENV.filters["docstr"] = _docstr
+
+
 def _render(template: str, ctx: dict) -> str:
     return _ENV.get_template(template).render(**ctx)
-
-
-def _camel(name: str) -> str:
-    return "".join(p.capitalize() or "_" for p in name.split("_"))
 
 
 def build_app_contexts(cfg: Config) -> list[dict]:
@@ -97,7 +109,7 @@ def build_app_contexts(cfg: Config) -> list[dict]:
     for label in pctx["model_apps"]:
         apps[label] = {
             "app": label,
-            "class_name": "".join(p.capitalize() or "_" for p in label.split("_")) + "Config",
+            "class_name": camel(label) + "Config",
             "models": [],
             "tasks": [t for t in cfg.background_jobs.tasks if t.app == label]
             if cfg.background_jobs.enabled else [],
@@ -115,12 +127,29 @@ def build_app_contexts(cfg: Config) -> list[dict]:
         app["has_user_model"] = any(m["is_user_model"] for m in ms)
         app["api_models"] = [m for m in ms if m["api"].enabled]
         app["user_model_ctx"] = next((m for m in ms if m["is_user_model"]), None)
-        app["ser_gis"] = any(sf["kind"] == "gis" for m in ms for sf in m["serializer_fields"])
-        app["ser_phone"] = any(sf["kind"] == "phone" for m in ms for sf in m["serializer_fields"])
+        # /api/auth/me/ needs the user serializer even when api.enabled is false
+        app["serializer_models"] = [m for m in ms if m["api"].enabled or m["is_user_model"]]
+        explicit = [sf for m in app["serializer_models"] for sf in m["serializer_fields"]]
+        app["ser_gis"] = any(sf["kind"] == "gis" for sf in explicit)
+        app["ser_phone"] = any(sf["kind"] == "phone" for sf in explicit)
+        app["ser_unique"] = any("UniqueValidator" in sf["explicit"] for sf in explicit)
+        app["ser_depth"] = any(m["serializer"]["depth"] for m in app["serializer_models"])
+        app["admin_models"] = [m for m in ms if m["admin"]["enabled"]]
+        app["admin_gis"] = any(m["admin"]["has_geo"] for m in app["admin_models"])
+        app["admin_user"] = any(m["is_user_model"] for m in app["admin_models"])
+        app["needs_validation_error"] = any(
+            m["soft_delete"].enabled and m["unique_fields"] for m in ms)
+        app["needs_not_authenticated"] = any(
+            m["viewset"]["auto_user_field"] and m["viewset"]["public_create"]
+            and not m["viewset"]["auto_user_nullable"] for m in app["api_models"])
         decls = [kw for m in ms for f in m["fields"] for _, kw in f["kwargs"]]
-        app["uses_validators"] = any("validators." in d for d in decls)
-        app["uses_timezone"] = any("timezone." in d for d in decls)
-        app["uses_uuid"] = any("uuid." in d for d in decls)
+        # look at the generated code, not at user text inside quotes
+        code = [re.sub(r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"", "''", kw) for kw in decls]
+        code += [fn["value"] for m in ms for fn in m["default_functions"]]
+        app["uses_validators"] = any("validators." in c for c in code)
+        app["uses_timezone"] = any(c == "timezone.now" for c in code)
+        app["uses_uuid"] = any("uuid.uuid4" in c for c in code)
+        app["uses_datetime"] = any("datetime." in c for c in code)
         for m in ms:
             m["rel_fields"] = [r for r in m["relations"] if not r.get("reverse_only")]
             m["has_rel_fields"] = bool(m["rel_fields"])
@@ -134,16 +163,17 @@ def build_app_contexts(cfg: Config) -> list[dict]:
             cls for m in app["api_models"] for cls in m["viewset"]["perm_imports"]
         })
         app["throttle_any"] = any(m["viewset"]["throttle_scope"] for m in app["api_models"])
-        app["pagination_any"] = any(m["viewset"]["page_size"] for m in app["api_models"])
+        app["pagination_any"] = any(
+            m["viewset"]["page_size"] and m["api"].pagination for m in app["api_models"])
         # ---- web (HTML pages) ----
         web_models = [m for m in ms if m["web"]["enabled"]]
         app["web_models"] = web_models
         page_tokens = [t for m in web_models for t in m["web"]["pages"].values()]
         app["web_login_any"] = any(t != "public" for t in page_tokens)
-        app["web_staff_any"] = any(t in ("staff", "admin") for t in page_tokens)
+        app["web_staff_any"] = "staff" in page_tokens
         app["web_test_any"] = any(t.startswith("role:") or t == "own" for t in page_tokens)
         app["web_roles"] = [
-            {"name": r, "class_name": _camel(r) + "RequiredMixin"}
+            {"name": r, "class_name": web_role_mixin(r)}
             for r in sorted({r for m in web_models for r in m["web"]["roles"]})
         ]
         # ---- serializer cross-app model imports ----
@@ -163,20 +193,6 @@ def build_app_contexts(cfg: Config) -> list[dict]:
             for m in app["api_models"]
         )
         app["has_filters"] = any(m["viewset"]["has_filters"] for m in app["api_models"])
-        if label == "core":
-            # core app: health endpoint only, no models
-            app["models"] = []
-            app["any_gis"] = app["any_phone"] = app["any_postgres"] = False
-            app["any_soft_delete"] = app["any_restore"] = False
-            app["has_user_model"] = False
-            app["api_models"] = []
-            app["ser_gis"] = app["ser_phone"] = False
-            app["uses_validators"] = app["uses_timezone"] = app["uses_uuid"] = False
-            app["needs_perm_import"] = False
-            app["web_models"] = []
-            app["web_login_any"] = app["web_staff_any"] = app["web_test_any"] = False
-            app["web_roles"] = []
-            app["ser_cross_imports"] = ""
     return [apps[label] for label in pctx["model_apps"]]
 
 
@@ -185,6 +201,8 @@ def _layer_wanted(only: str | None, rel: str, template: str) -> bool:
         return True
     if only == "settings":
         # config package + env/requirements + manage.py
+        if rel in CORE_SUPPORT:  # modules that settings.py points at
+            return True
         return (rel.startswith("config/") and rel.endswith(".py")) or \
             rel in (".env.example", "requirements.txt") or rel == "manage.py" or \
             rel.endswith("celery.py")
@@ -197,6 +215,8 @@ def _layer_wanted(only: str | None, rel: str, template: str) -> bool:
         ):
             return True
         return rel in ("config/urls.py", "config/settings.py")
+    if only == "views" and rel.endswith("/permissions.py"):
+        return True
     prefix, suffix = _LAYER_FILTERS.get(only, (None, None))
     if prefix is None:
         return True
@@ -205,14 +225,17 @@ def _layer_wanted(only: str | None, rel: str, template: str) -> bool:
 
 def generate_all(cfg: Config, out_root: Path, *, only: str | None = None,
                  force: bool = False) -> GenResult:
-    """Render the full project tree into out_root/<project.dir>."""
+    """Render the full project tree into out_root/<project.dir>.
+
+    Everything is rendered in memory first: if a template fails, nothing on
+    disk has changed.
+    """
+    if only is not None and only not in LAYERS:
+        raise ValueError(f"unknown layer '{only}' (expected {' | '.join(LAYERS)})")
     pctx = project_context(cfg)
     apps = build_app_contexts(cfg)
-    root = out_root / cfg.project.dir
+    root = Path(out_root) / cfg.project.dir
     w = _WriterFacade(root, only, force)
-
-    root.mkdir(parents=True, exist_ok=True)
-    w.ensure_dir("apps")
 
     # -- project scaffolding ------------------------------------------------
     w.emit("manage.py", "manage.py.j2", pctx)
@@ -234,7 +257,6 @@ def generate_all(cfg: Config, out_root: Path, *, only: str | None = None,
     w.raw_write("apps/__init__.py", "")
     for app in apps:
         base = f"apps/{app['app']}"
-        w.ensure_dir(f"{base}/migrations")
         ctx = {**pctx, "app": app}
 
         w.raw_write(f"{base}/__init__.py", "")
@@ -242,13 +264,14 @@ def generate_all(cfg: Config, out_root: Path, *, only: str | None = None,
         w.raw_write(f"{base}/migrations/__init__.py", "")
         if app["models"]:
             w.emit(f"{base}/models.py", "app/models.py.j2", ctx)
-        if app["api_models"]:
+        if app["serializer_models"]:
             w.emit(f"{base}/serializers.py", "app/serializers.py.j2", ctx)
             w.emit(f"{base}/views.py", "app/views.py.j2", ctx)
+        if app["api_models"]:
             w.emit(f"{base}/urls.py", "app/urls.py.j2", ctx)
         if any(m["viewset"]["has_filters"] for m in app["api_models"]):
             w.emit(f"{base}/filters.py", "app/filters.py.j2", ctx)
-        if app["models"]:
+        if app["admin_models"]:
             w.emit(f"{base}/admin.py", "app/admin.py.j2", ctx)
         if app["tasks"]:
             w.emit(f"{base}/tasks.py", "app/tasks.py.j2", ctx)
@@ -268,10 +291,15 @@ def generate_all(cfg: Config, out_root: Path, *, only: str | None = None,
                     )
 
     # -- core app extras -------------------------------------------------------
-    for template, rel in (("core/views.py.j2", "apps/core/views.py"),
-                          ("core/urls.py.j2", "apps/core/urls.py"),
-                          ("core/pagination.py.j2", "apps/core/pagination.py")):
-        w.emit(rel, template, pctx)
+    core = ["views", "urls", "pagination", "exceptions", "validators"]
+    if cfg.auth.enabled and cfg.auth.email_verification == "mandatory":
+        core.append("tokens")
+    if pctx["signup_extra_fields"] and cfg.auth.registration.enabled:
+        core.append("signup")
+    if pctx["uses_depth"]:
+        core.append("serializers")
+    for name in core:
+        w.emit(f"apps/core/{name}.py", f"core/{name}.py.j2", pctx)
 
     # -- core web front (home / login / logout + shared base template) ---------
     if pctx["uses_web"]:
@@ -285,40 +313,31 @@ def generate_all(cfg: Config, out_root: Path, *, only: str | None = None,
 
 
 class _WriterFacade:
-    """Writer + --only layer filtering + cosmetic normalization."""
+    """Collects rendered files, filtered by --only, and writes them at the end."""
 
     def __init__(self, root: Path, only: str | None, force: bool):
-        from .generator import Writer
         self.only = only
         self.writer = Writer(root, force=force)
+        self.pending: dict[str, str] = {}
 
     def emit(self, rel: str, template: str, ctx: dict) -> None:
         if not _layer_wanted(self.only, rel, template):
             return
-        content = normalize_py(_render(template, ctx))
-        self.writer.write(rel, content)
+        content = _render(template, ctx)
+        self.pending[rel] = normalize_py(content) if rel.endswith(".py") else content
 
     def emit_text(self, rel: str, content: str) -> None:
-        """Write pre-rendered content (HTML templates) with layer filtering."""
-        if not _layer_wanted(self.only, rel, ""):
-            return
-        self.writer.write(rel, content)
+        """Queue pre-rendered content (HTML templates) with layer filtering."""
+        if _layer_wanted(self.only, rel, ""):
+            self.pending[rel] = content
 
     def raw_write(self, rel: str, content: str) -> None:
-        if self.only:
-            return
-        self.writer.write(rel, content)
-
-    def ensure_dir(self, rel: str) -> None:
-        self.writer.ensure_dir(rel)
+        if not self.only:
+            self.pending[rel] = content
 
     def finish(self) -> GenResult:
-        # cosmetic second pass: collapse blank-line runs in .py files
-        for p in list(self.writer.written):
-            if p.suffix == ".py":
-                text = p.read_text(encoding="utf-8")
-                fixed = normalize_py(text)
-                if fixed != text:
-                    p.write_text(fixed, encoding="utf-8")
+        for rel, content in self.pending.items():
+            self.writer.write(rel, content)
         return GenResult(root=self.writer.root, written=self.writer.written,
-                         kept=self.writer.skipped, log=self.writer.log)
+                         kept=self.writer.skipped, outdated=self.writer.outdated,
+                         log=self.writer.log)

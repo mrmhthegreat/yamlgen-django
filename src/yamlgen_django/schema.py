@@ -304,6 +304,15 @@ class Model:
     soft_delete_cfg: SoftDelete = dc_field(default_factory=SoftDelete)
     is_user_model: bool = False
 
+    @property
+    def pk_field(self) -> Optional[ModelField]:
+        return next((f for f in self.fields if f.primary), None)
+
+    @property
+    def pk_name(self) -> str:
+        """Primary key column: the ``primary: true`` field or Django's ``id``."""
+        return self.pk_field.name if self.pk_field else "id"
+
 
 # ---------------------------------------------------------------------------
 # root

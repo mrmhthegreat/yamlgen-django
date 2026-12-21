@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import pytest
+from conftest import MASTER_YAML
 
-from yamlgen_django.errors import ConfigError, ValidationError
+from yamlgen_django.errors import ConfigError
 
 
 def test_master_config_is_valid():
     from yamlgen_django.loader import load_config
 
-    cfg, d = load_config(path="m.yaml")
+    cfg, d = load_config(path=str(MASTER_YAML))
     assert not d.has_errors
     assert cfg.project.name == "blogapi"
     assert cfg.auth.enabled is True

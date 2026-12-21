@@ -6,9 +6,7 @@ import pytest
 
 from yamlgen_django.context import enum_values, model_field_decl
 from yamlgen_django.cronexpr import cron_args
-from yamlgen_django.errors import ConfigError
 from yamlgen_django.fields import REGISTRY, get_spec
-from yamlgen_django.loader import load_config
 from yamlgen_django.schema import Model, ModelField, Config
 
 
@@ -40,11 +38,17 @@ def test_enum_values_plain_and_labeled():
 
 
 def test_cron_args_variants():
-    assert cron_args("* * * * *") == "minute=0"  # all-wild -> sensible default
+    assert cron_args("* * * * *") == ""  # crontab() already means every minute
     assert cron_args("0 3 * * *") == "minute=0, hour=3"
     assert cron_args("*/15 * * * *") == 'minute="*/15"'
     assert cron_args("0 0 1 1 *") == "minute=0, hour=0, day_of_month=1, month_of_year=1"
     assert cron_args("30 8 * * 1-5") == 'minute=30, hour=8, day_of_week="1-5"'
+    assert cron_args("0 9 * * 7") == "minute=0, hour=9, day_of_week=0"
+    assert cron_args("0 9 * * 5-7") == 'minute=0, hour=9, day_of_week="5,6,0"'
+    assert cron_args("0 9 * * mon-fri") == 'minute=0, hour=9, day_of_week="1-5"'
+    for bad in ("99 * * * *", "*/0 * * * *", "0 24 * * *", "0 0 0 * *", "30-10 * * * *"):
+        with pytest.raises(ValueError):
+            cron_args(bad)
     with pytest.raises(ValueError):
         cron_args("* * * *")
     with pytest.raises(ValueError):

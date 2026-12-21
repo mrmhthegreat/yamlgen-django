@@ -6,57 +6,47 @@ stay declarative and the output is deterministic.
 
 from __future__ import annotations
 
+import datetime
 import json
-import keyword
 import re
 from typing import Any
 
 from . import fields as field_registry
+from .naming import camel as _camel, plural as _plural, snake as _snake
 from .pyfmt import py
 from .schema import Config, Model, ModelField, Relation
 
-RESERVED_APP_LABELS = {
-    "auth", "admin", "contenttypes", "sessions", "sites", "messages",
-    "staticfiles", "gis", "postgres", "account", "socialaccount", "headless",
-    "rest_framework", "django_filters", "phonenumber_field", "corsheaders",
-    "core", "migrations", "django_celery_beat",
-}
+def enum_class_name(field_name: str, model: Model | None = None,
+                    cfg: Config | None = None) -> str:
+    """``status`` -> ``StatusChoices``.
 
-
-def _snake(name: str) -> str:
-    s1 = re.sub(r"(.)([A-Z][a-z]+)", r"\1_\2", name)
-    return re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s1).lower()
-
-
-def _kebab(name: str) -> str:
-    return _snake(name).replace("_", "-")
-
-
-def _plural(word: str) -> str:
-    if word.endswith("s") or word.endswith("x") or word.endswith("ch") or word.endswith("sh"):
-        return word + "es"
-    if word.endswith("y") and not word.endswith(("ay", "ey", "oy", "uy")):
-        return word[:-1] + "ies"
-    return word + "s"
-
-
-def enum_class_name(field_name: str) -> str:
-    return "".join(p.capitalize() or "_" for p in field_name.split("_")) + "Choices"
+    Two models of one app may both have a ``status`` enum; their classes live
+    in the same models.py, so those get the model name as a prefix.
+    """
+    base = _camel(field_name) + "Choices"
+    if model is None or cfg is None:
+        return base
+    same = [m for m in cfg.models if m.app == model.app
+            for f in m.fields if f.type == "enum" and _camel(f.name) + "Choices" == base]
+    names = {m.name for m in cfg.models}
+    return f"{model.name}{base}" if len(same) > 1 or base in names else base
 
 
 def enum_values(choices: list) -> list[tuple[str, str, str]]:
     """-> [(CONST_NAME, value, label)]"""
-    out = []
+    out: list[tuple[str, str, str]] = []
+    used: set[str] = set()
     for c in choices:
         if isinstance(c, dict):
             value = str(c.get("value"))
-            label = str(c.get("label", value.replace("_", " ").capitalize()))
+            label = str(c.get("label") or value.replace("_", " ").capitalize())
         else:
             value = str(c)
             label = value.replace("_", " ").capitalize()
-        const = value.upper() if re.match(r"^[A-Za-z0-9_]+$", value) else "V" + str(len(out))
-        if not const.isidentifier():
-            const = "V" + str(len(out))
+        const = re.sub(r"[^A-Za-z0-9]+", "_", value).strip("_").upper()
+        if not const or not const.isascii() or const[0].isdigit() or const in used:
+            const = f"V{len(out)}"
+        used.add(const)
         out.append((const, value, label))
     return out
 
@@ -66,8 +56,32 @@ def enum_values(choices: list) -> list[tuple[str, str, str]]:
 # ---------------------------------------------------------------------------
 
 
-def _default_for(field: ModelField, spec: field_registry.FieldSpec, model: Model) -> Any:
-    return field.default
+ARRAY_BASE_FIELDS = {
+    "int": "models.IntegerField()", "smallint": "models.SmallIntegerField()",
+    "bigint": "models.BigIntegerField()", "positive_int": "models.PositiveIntegerField()",
+    "positive_smallint": "models.PositiveSmallIntegerField()",
+    "float": "models.FloatField()", "bool": "models.BooleanField()",
+    "decimal": "models.DecimalField(max_digits=10, decimal_places=2)",
+    "text": "models.TextField()", "uuid": "models.UUIDField()", "date": "models.DateField()",
+    "datetime": "models.DateTimeField()", "time": "models.TimeField()",
+    "duration": "models.DurationField()", "ip": "models.GenericIPAddressField()",
+    "email": "models.EmailField()", "url": "models.URLField()",
+}
+
+
+def _default_expr(field: ModelField, model: Model) -> str:
+    """Python expression for ``default=``; mutable values become callables."""
+    if isinstance(field.default, (dict, list)):
+        if not field.default:
+            return type(field.default).__name__  # default=dict / default=list
+        return f"default_{_snake(model.name)}_{field.name}"
+    return py(field.default)
+
+
+def default_functions(model: Model) -> list[dict]:
+    """Module-level factories for non-empty json / array defaults."""
+    return [{"name": _default_expr(f, model), "value": py(f.default)}
+            for f in model.fields if isinstance(f.default, (dict, list)) and f.default]
 
 
 def model_field_decl(field: ModelField, model: Model, cfg: Config) -> dict:
@@ -84,6 +98,18 @@ def model_field_decl(field: ModelField, model: Model, cfg: Config) -> dict:
             "kwargs": [("auto_now_add", "True")], "is_gis": False,
         }
 
+    # an integer "id" primary key is numbered by the database, like Django's own
+    if field.primary and field.name == "id" and field.default is None \
+            and spec.yaml_type in ("int", "smallint", "bigint", "positive_int",
+                                   "positive_smallint"):
+        cls = {"smallint": "SmallAutoField", "positive_smallint": "SmallAutoField",
+               "bigint": "BigAutoField"}.get(spec.yaml_type, "AutoField")
+        return {
+            "name": field.name, "field": field, "spec": spec, "module": "models",
+            "class": cls, "cls_ref": f"models.{cls}",
+            "kwargs": [("primary_key", "True")], "is_gis": False,
+        }
+
     kwargs: list[tuple[str, str]] = []
 
     def _has(key: str) -> bool:
@@ -91,25 +117,14 @@ def model_field_decl(field: ModelField, model: Model, cfg: Config) -> dict:
 
     if spec.yaml_type == "enum":
         choices = enum_values(field.choices)
-        max_len = max(len(v) for _, v, _ in choices)
-        kwargs.append(("choices", f"{enum_class_name(field.name)}.choices"))
+        max_len = max(1, *(len(v) for _, v, _ in choices))
+        kwargs.append(("choices", f"{enum_class_name(field.name, model, cfg)}.choices"))
         kwargs.append(("max_length", str(max_len)))
         if field.default is not None:
             kwargs.append(("default", py(str(field.default))))
     elif spec.yaml_type == "array":
         item_spec = field_registry.get_spec(field.items)
-        if item_spec.yaml_type == "string":
-            base = "models.CharField(max_length=255)"
-        elif item_spec.yaml_type in ("enum",):
-            base = "models.CharField(max_length=255)"
-        elif item_spec.yaml_type in ("int", "bigint", "smallint", "positive_int"):
-            base = "models.IntegerField()"
-        elif item_spec.yaml_type in ("float",):
-            base = "models.FloatField()"
-        elif item_spec.yaml_type in ("bool",):
-            base = "models.BooleanField()"
-        else:
-            base = f"models.CharField(max_length=255)"
+        base = ARRAY_BASE_FIELDS.get(item_spec.yaml_type, "models.CharField(max_length=255)")
         kwargs.append(("base_field", base))
         if field.nullable:
             kwargs.append(("null", "True"))
@@ -118,8 +133,11 @@ def model_field_decl(field: ModelField, model: Model, cfg: Config) -> dict:
         if spec.needs_max_length:
             kwargs.append(("max_length", str(field.max_length or spec.defaults.get("max_length", 255))))
         if spec.yaml_type == "decimal":
-            kwargs.append(("max_digits", str(field.max_digits or 10)))
-            kwargs.append(("decimal_places", str(field.decimal_places or 2)))
+            kwargs.append(("max_digits", str(10 if field.max_digits is None else field.max_digits)))
+            kwargs.append(("decimal_places", str(2 if field.decimal_places is None else field.decimal_places)))
+
+    if "gis" in spec.features and field.srid != 4326:
+        kwargs.append(("srid", str(field.srid)))
 
     # common options
     if field.nullable:
@@ -139,34 +157,34 @@ def model_field_decl(field: ModelField, model: Model, cfg: Config) -> dict:
         if field.nullable and not _has("null"):
             kwargs.append(("null", "True"))
     if field.default is not None and spec.yaml_type not in ("enum",):
-        kwargs.append(("default", py(field.default)))
+        kwargs.append(("default", _default_expr(field, model)))
     if field.help_text:
         kwargs.append(("help_text", py(field.help_text)))
     if field.verbose_name:
         kwargs.append(("verbose_name", py(field.verbose_name)))
     if field.primary:
-        kwargs.insert(0, ("primary_key", "True"))
+        kwargs = [("primary_key", "True")] + [k for k in kwargs if k[0] != "unique"]
+        if spec.yaml_type == "uuid" and field.default is None:
+            kwargs += [("default", "uuid.uuid4"), ("editable", "False")]
 
     validators: list[str] = []
+    if spec.yaml_type == "text" and field.max_length is not None:
+        kwargs.append(("max_length", str(field.max_length)))
+        validators.append(f"validators.MaxLengthValidator({field.max_length})")
     if field.min_length is not None:
         validators.append(f"validators.MinLengthValidator({field.min_length})")
-    if field.max_length is None and field.max_length is not None:
-        pass
     if field.minimum is not None:
-        validators.append(f"validators.MinValueValidator({field.minimum})")
+        validators.append(f"validators.MinValueValidator({py(field.minimum)})")
     if field.maximum is not None:
-        validators.append(f"validators.MaxValueValidator({field.maximum})")
+        validators.append(f"validators.MaxValueValidator({py(field.maximum)})")
     if field.regex:
         validators.append(f"validators.RegexValidator(regex={py(field.regex)})")
     if validators:
         kwargs.append(("validators", "[" + ", ".join(validators) + "]"))
 
-    # string fields need blank=True when not required (serializer ergonomics)
-    if not field.nullable and spec.module == "models" and spec.yaml_type in (
-            "string", "text", "email", "url", "slug") and field.default is None and not field.primary:
-        # leave required; Django blank defaults False
-        pass
-    if not field.nullable and spec.yaml_type in ("phone_number",):
+    # an optional phone is stored as ""; a unique one must stay required, since
+    # two empty strings would collide
+    if spec.yaml_type == "phone_number" and not field.nullable and not field.unique:
         kwargs.append(("blank", "True"))
         if field.default is None:
             kwargs.append(("default", '""'))
@@ -210,11 +228,8 @@ def relation_decl(rel: Relation, cfg: Config) -> dict:
         if rel.nullable:
             kwargs.append(("null", "True"))
             kwargs.append(("blank", "True"))
-        related = rel.related_name or _plural(_snake(rel.model))
-    else:
-        # ManyToManyField has no on_delete
-        related = rel.related_name or rel.name
-    kwargs.append(("related_name", py(related)))
+    if rel.related_name:  # resolved by checks.assign_related_names
+        kwargs.append(("related_name", py(rel.related_name)))
     if rel.type == "many_to_many":
         kwargs.append(("blank", "True"))
 
@@ -235,9 +250,29 @@ def relation_decl(rel: Relation, cfg: Config) -> dict:
 # ---------------------------------------------------------------------------
 
 
+def _explicit_kwargs(f: ModelField, model: Model) -> str:
+    """Arguments DRF would have derived had the field not been declared by hand."""
+    phone = f.type == "phone_number"
+    optional = f.nullable or f.default is not None or (phone and not f.unique)
+    kwargs = []
+    if f.read_only:
+        return "read_only=True"
+    if f.write_only:
+        kwargs.append("write_only=True")
+    required = (not optional) if f.required is None else f.required
+    if not required:
+        kwargs.append("required=False")
+    if f.nullable:
+        kwargs.append("allow_null=True")
+    if phone and optional:
+        kwargs.append("allow_blank=True")
+    if f.unique:
+        kwargs.append(f"validators=[UniqueValidator(queryset={model.name}.objects.all())]")
+    return ", ".join(kwargs)
+
+
 def serializer_fields(model: Model, cfg: Config) -> list[dict]:
     out = []
-    auto = {"id": "AutoField"}
     for f in model.fields:
         spec = field_registry.get_spec(f.type)
         if spec is None:
@@ -249,10 +284,10 @@ def serializer_fields(model: Model, cfg: Config) -> list[dict]:
             "kind": "standard",
         }
         if f.type == "phone_number":
-            entry["explicit"] = "PhoneNumberField()"
+            entry["explicit"] = f"PhoneNumberField({_explicit_kwargs(f, model)})"
             entry["kind"] = "phone"
         elif "gis" in spec.features:
-            entry["explicit"] = "GeometryField()"
+            entry["explicit"] = f"GeometryField({_explicit_kwargs(f, model)})"
             entry["kind"] = "gis"
         elif f.type == "array":
             entry["kind"] = "array"
@@ -273,6 +308,8 @@ def serializer_extra_kwargs(model: Model, cfg: Config) -> dict[str, dict]:
     """Field-level serializer overrides (write_only / read_only / required)."""
     kw: dict[str, dict] = {}
     for f in model.fields:
+        if f.type == "phone_number" or f.type in field_registry.GEO_TYPES:
+            continue  # declared explicitly, see _explicit_kwargs
         entry: dict = {}
         if f.write_only:
             entry["write_only"] = True
@@ -332,9 +369,12 @@ def owner_field_of(model: Model, cfg: Config) -> str | None:
 # permissions resolution
 # ---------------------------------------------------------------------------
 
+_TOKEN_ALIASES = {"allow_any": "public", "is_authenticated": "authenticated",
+                  "admin": "staff"}
+
 
 def permission_tokens(spec: str) -> list[str]:
-    return [t for t in re.split(r"[,\s]+", spec or "") if t]
+    return [_TOKEN_ALIASES.get(t, t) for t in re.split(r"[,\s]+", spec or "") if t]
 
 
 def per_action_permissions(model: Model) -> dict[str, list[str]] | None:
@@ -358,17 +398,17 @@ def _perm_expr(model: Model, cfg: Config) -> dict:
         # expressions assume `from rest_framework import permissions` in views
         exprs = []
         for tok in tokens:
-            if tok in ("public", "allow_any"):
+            if tok == "public":
                 exprs.append("permissions.AllowAny")
-            elif tok in ("authenticated", "is_authenticated"):
+            elif tok == "authenticated":
                 exprs.append("permissions.IsAuthenticated")
-            elif tok in ("staff", "admin"):
+            elif tok == "staff":
                 exprs.append("permissions.IsAdminUser")
             elif tok == "own":
                 imports.add("OwnRecord")
                 exprs.append("OwnRecord")
             elif tok.startswith("role:"):
-                cls = role_map.get(tok.split(":", 1)[1], "IsAuthenticated")
+                cls = role_map[tok.split(":", 1)[1]]
                 imports.add(cls)
                 exprs.append(cls)
             else:
@@ -378,10 +418,11 @@ def _perm_expr(model: Model, cfg: Config) -> dict:
     api = model.api
     flat = convert(permission_tokens(api.auth) or ["public"])
     per_action = None
-    if per_action_permissions(model) is not None:
-        per_action = {}
-        for action, tokens in per_action_permissions(model).items():
-            per_action[action] = convert(tokens)
+    table = per_action_permissions(model)
+    if table is not None:
+        per_action = {action: convert(tokens) for action, tokens in table.items()}
+        # undoing a delete needs the same rights as deleting
+        per_action["restore"] = per_action["destroy"]
     return {"flat": flat, "per_action": per_action, "imports": sorted(imports)}
 
 
@@ -412,6 +453,7 @@ def viewset_info(model: Model, cfg: Config) -> dict:
         elif rel.type == "many_to_many":
             qs_related.append(("prefetch_related", rel.name))
 
+    list_tokens = permission_tokens(api.permissions.get("list", api.auth))
     all_specs = [api.auth] + list(api.permissions.values())
     uses_own = api.own_records or any(
         "own" in permission_tokens(s or "") for s in all_specs)
@@ -424,16 +466,20 @@ def viewset_info(model: Model, cfg: Config) -> dict:
 
     filters_fields: dict[str, list[str]] = {}
     field_types = {f.name: f.type for f in model.fields}
-    rel_types = {r.name: "fk" for r in model.relations if r.type in ("belongs_to", "one_to_one")}
+    rel_types = {r.name for r in model.relations
+                 if r.type in ("belongs_to", "one_to_one", "many_to_many")}
     for ref in api.filters:
         if ref in field_types:
             filters_fields[ref] = FILTER_LOOKUPS.get(field_types[ref], ["exact"])
         elif ref in rel_types:
             filters_fields[ref] = ["exact"]
-        elif ref in ("created_at", "updated_at") and model.timestamps:
+        elif ref in ("created_at", "updated_at", "deleted_at"):
             filters_fields[ref] = ["exact", "year", "month", "gte", "lte"]
+        elif ref == model.pk_name:
+            filters_fields[ref] = ["exact"]
 
-    ordering_fields = list(api.ordering)
+    # "-created_at" sorts by default; ?ordering= is matched on the bare name
+    ordering_fields = list(dict.fromkeys(o.removeprefix("-") for o in api.ordering))
     if not ordering_fields and model.timestamps:
         ordering_fields = ["created_at"]
 
@@ -448,10 +494,14 @@ def viewset_info(model: Model, cfg: Config) -> dict:
     return {
         "qs_expr": qs_expr,
         "auto_user_field": auto_user_field,
+        "auto_user_nullable": any(r.name == auto_user_field and r.nullable
+                                  for r in model.relations),
+        "public_create": permission_tokens(api.permissions.get("create", api.auth))
+                         in (["public"], []),
+        "own_list": uses_own and "own" in list_tokens and not api.own_records,
         "filters_fields": filters_fields,
         "search_fields": list(api.search_fields),
         "ordering_fields": ordering_fields,
-        "default_ordering": (ordering_fields[0] if ordering_fields else ""),
         "qs_related": qs_related,
         "owner_field": owner_field,
         "uses_own": uses_own,
@@ -460,7 +510,8 @@ def viewset_info(model: Model, cfg: Config) -> dict:
         "flat_perms": perm["flat"],
         "page_size": api.page_size,
         "throttle_scope": _snake(model.name) if api.throttle else "",
-        "has_restore": model.soft_delete_cfg.enabled and model.soft_delete_cfg.include_restore,
+        "has_restore": (model.soft_delete_cfg.enabled and model.soft_delete_cfg.include_restore
+                        and not model.is_user_model),
         "has_filters": bool(filters_fields),
         "has_search": bool(api.search_fields),
         "has_ordering": bool(ordering_fields),
@@ -474,10 +525,6 @@ WEB_PAGES = ("list", "detail", "create", "update", "delete")
 # ---------------------------------------------------------------------------
 # serializer info (type / nested sub-serializers / hyperlinks)
 # ---------------------------------------------------------------------------
-
-
-def _camel(name: str) -> str:
-    return "".join(p.capitalize() or "_" for p in name.split("_"))
 
 
 def serializer_info(model: Model, cfg: Config) -> dict:
@@ -502,6 +549,7 @@ def serializer_info(model: Model, cfg: Config) -> dict:
                 "fields": list(nfields),
                 "class_name": f"{model.name}{_camel(rel_name)}NestedSerializer",
                 "auto_user": rel_name == auto_user,  # server-set: read-only nested display
+                "nullable": rel.nullable and rel.type != "many_to_many",
                 "required": not (rel.nullable or rel.type == "many_to_many"),
                 "write_name": rel_name + ("_ids" if rel.type == "many_to_many" else "_id"),
             })
@@ -538,7 +586,7 @@ def serializer_info(model: Model, cfg: Config) -> dict:
     return {
         "type": "model" if model.is_user_model else ser.type,
         "hyperlinked": hyperlinked,
-        "depth": ser.depth,
+        "depth": 0 if model.is_user_model else ser.depth,
         "nested": nested,
         "hyper_rel": hyper_rel,
         "declared_fields": declared,
@@ -558,6 +606,12 @@ def _field_label(f) -> str:
 
 
 _LIST_HIDDEN_KINDS = {"m2m", "file", "geo", "json", "array"}
+
+
+def web_role_mixin(role: str) -> str:
+    name = _camel(role)
+    # "StaffRequiredMixin" is the built-in staff check
+    return f"Role{name}RequiredMixin" if name == "Staff" else f"{name}RequiredMixin"
 
 
 def web_info(model: Model, cfg: Config) -> dict:
@@ -582,8 +636,10 @@ def web_info(model: Model, cfg: Config) -> dict:
         form_fields = []
         for f in model.fields:
             spec = field_registry.get_spec(f.type)
-            if f.primary or f.name == "password":
+            if f.name == "password" or f.read_only:
                 continue
+            if f.primary and (f.name == "id" or f.type == "uuid"):
+                continue  # assigned automatically
             if spec is None:
                 continue
             if "gis" in spec.features or f.type == "array":
@@ -646,10 +702,10 @@ def web_info(model: Model, cfg: Config) -> dict:
         if tok == "public":
             return []
         if tok == "staff":
-            return ["LoginRequiredMixin", "StaffRequiredMixin"]
+            return ["StaffRequiredMixin"]
         if tok.startswith("role:"):
             # the role mixin already inherits LoginRequiredMixin
-            return [_camel(tok.split(":", 1)[1]) + "RequiredMixin"]
+            return [web_role_mixin(tok.split(":", 1)[1])]
         if tok == "own" and page != "list":
             # the owner mixin already inherits LoginRequiredMixin;
             # list pages scope the queryset instead (see qs_own_filter)
@@ -667,6 +723,8 @@ def web_info(model: Model, cfg: Config) -> dict:
         "enabled": True,
         "base_path": web.base_path,
         "prefix": web.base_path.strip("/") + "/",
+        "pk_converter": {"uuid": "uuid", "string": "str", "slug": "slug"}.get(
+            model.pk_field.type if model.pk_field else "", "int"),
         "pages": tokens,
         "paginate_by": web.paginate_by,
         "form_fields": form_fields,
@@ -711,7 +769,7 @@ EXAMPLE_VALUES = {
 
 
 def _example_field_value(f: ModelField) -> Any:
-    if f.default is not None and f.type != "enum":
+    if f.default is not None and f.default not in ("now()", "uuid4()") and f.type != "enum":
         return f.default
     if f.type == "enum" and f.choices:
         c = f.choices[0]
@@ -723,15 +781,26 @@ def _example_field_value(f: ModelField) -> Any:
     return EXAMPLE_VALUES.get(f.type, "example")
 
 
+def _example_pk(model: Model) -> Any:
+    pk = model.pk_field
+    return 1 if pk is None or pk.name == "id" and pk.type != "uuid" \
+        else EXAMPLE_VALUES.get(pk.type, 1)
+
+
+def _json_default(value: Any) -> str:
+    if isinstance(value, datetime.timedelta):
+        return str(value)
+    return value.isoformat() if hasattr(value, "isoformat") else str(value)
+
+
 def example_response(model: Model, cfg: Config) -> str:
     """Pretty-printed example JSON of a retrieve response for the README."""
     ser = model.serializer
-    auto_user = auto_user_field_of(model, cfg)
     hyperlinked = ser.type == "hyperlinked" and not model.is_user_model
     data: dict[str, Any] = {}
     if hyperlinked:
         data["url"] = f"http://localhost:8000{model.api.base_path}/1/"
-    data["id"] = 1
+    data[model.pk_name] = _example_pk(model)
     if model.is_user_model:
         # mirror the fixed, safe profile serializer (no password / is_staff)
         username = ("email" if cfg.auth.login_by in ("email", "email_or_username")
@@ -743,19 +812,23 @@ def example_response(model: Model, cfg: Config) -> str:
                 continue
             data[f.name] = _example_field_value(f)
         data["date_joined"] = "2026-01-31T12:00:00Z"
-        return json.dumps(data, indent=2, ensure_ascii=False)
+        return json.dumps(data, indent=2, ensure_ascii=False, default=_json_default)
     for f in model.fields:
-        data[f.name] = _example_field_value(f)
+        if not f.write_only and not f.primary:
+            data[f.name] = _example_field_value(f)
     for rel in model.relations:
         if rel.type not in ("belongs_to", "one_to_one", "many_to_many"):
             continue
         nfields = (ser.nested or {}).get(rel.name)
         if nfields:
             target = cfg.model_by_name(rel.model)
-            sub = {"id": 1}
+            sub = {}
             for nf in nfields:
-                if nf in ("id", "created_at", "updated_at"):
-                    sub[nf] = 1 if nf == "id" else "2026-01-31T12:00:00Z"
+                if nf == target.pk_name:
+                    sub[nf] = _example_pk(target)
+                    continue
+                if nf in ("created_at", "updated_at"):
+                    sub[nf] = "2026-01-31T12:00:00Z"
                     continue
                 tf = next((x for x in target.fields if x.name == nf), None)
                 sub[nf] = _example_field_value(tf) if tf else "example"
@@ -773,7 +846,7 @@ def example_response(model: Model, cfg: Config) -> str:
         data["updated_at"] = "2026-01-31T12:00:00Z"
     if model.soft_delete_cfg.enabled:
         data["deleted_at"] = None
-    return json.dumps(data, indent=2, ensure_ascii=False)
+    return json.dumps(data, indent=2, ensure_ascii=False, default=_json_default)
 
 
 # ---------------------------------------------------------------------------
@@ -799,7 +872,8 @@ def admin_info(model: Model, cfg: Config) -> dict:
     raw_id = [r.name for r in model.relations if r.type in ("belongs_to", "one_to_one")]
     has_geo = any(f.type in field_registry.GEO_TYPES for f in model.fields)
     return {
-        "list_display": display or ["id"],
+        "enabled": model.admin.enabled,
+        "list_display": display or [model.pk_name],
         "list_filter": list_filter,
         "search_fields": search,
         "raw_id_fields": raw_id,
@@ -814,10 +888,11 @@ def admin_info(model: Model, cfg: Config) -> dict:
 
 def model_context(model: Model, cfg: Config) -> dict:
     ser_info = serializer_info(model, cfg)
-    all_fields = ["id"]
+    all_fields = [model.pk_name]
     if ser_info["hyperlinked"]:
         all_fields.append("url")
-    all_fields += [sf["name"] for sf in serializer_fields(model, cfg)]
+    all_fields += [sf["name"] for sf in serializer_fields(model, cfg)
+                   if sf["name"] not in all_fields]
     for n in ser_info["nested"]:
         if not n["auto_user"]:
             all_fields.append(n["write_name"])
@@ -840,13 +915,17 @@ def model_context(model: Model, cfg: Config) -> dict:
         "enums": [
             {
                 "field": f.name,
-                "class_name": enum_class_name(f.name),
+                "class_name": enum_class_name(f.name, model, cfg),
                 "choices": enum_values(f.choices),
                 "max_len": max(len(v) for _, v, _ in enum_values(f.choices)),
                 "default": f.default,
             }
             for f in model.fields if f.type == "enum"
         ],
+        "default_functions": default_functions(model),
+        "pk_name": model.pk_name,
+        # soft-deleted rows still occupy their unique values
+        "unique_fields": [f.name for f in model.fields if f.unique and not f.primary],
         "serializer_fields": serializer_fields(model, cfg),
         "serializer_all_fields": all_fields,
         "serializer_extra_kwargs": extra_kwargs,
@@ -863,19 +942,39 @@ def model_context(model: Model, cfg: Config) -> dict:
     if model.is_user_model:
         ctx["username_field"] = ("email" if cfg.auth.login_by in ("email", "email_or_username")
                                  else "username")
-        ctx["required_fields"] = []
-        ctx["has_username"] = cfg.auth.login_by in ("username", "email_or_username")
-        ctx["has_email"] = cfg.auth.login_by in ("email", "email_or_username")
+        # what createsuperuser asks for next to the login name and password
+        ctx["required_fields"] = [
+            f.name for f in model.fields
+            if not f.nullable and f.default is None
+            and f.name not in (ctx["username_field"], "password", "date_joined")
+            and (f.unique or f.type in ("int", "smallint", "bigint", "positive_int",
+                                        "positive_smallint", "float", "decimal", "date",
+                                        "datetime", "time", "duration", "uuid"))
+            and not f.primary
+        ] + [r.name for r in model.relations
+             if r.type in ("belongs_to", "one_to_one") and not r.nullable]
         personal = [f.name for f in model.fields
                     if f.name not in ("is_active", "is_staff", "date_joined",
-                                      ctx["username_field"], "password")]
+                                      ctx["username_field"], "password") and not f.primary]
+        ctx["admin_relations"] = [r.name for r in model.relations
+                                  if r.type in ("belongs_to", "one_to_one", "many_to_many")]
         ctx["personal_fields"] = personal
         ctx["user_serializer_fields"] = (
-            [ctx["username_field"]]
+            [model.pk_name, ctx["username_field"]]
             + [f["name"] for f in ctx["serializer_fields"]
                if f["name"] in personal and f["kind"] != "relation"]
             + ["date_joined"]
         )
+        # `role` drives permissions, so users may see it but never change it
+        ctx["user_read_only_fields"] = [ctx["username_field"], "date_joined"] + [
+            f.name for f in model.fields
+            if f.name in personal and (f.name == "role" or f.read_only)
+        ]
+        ctx["user_extra_kwargs"] = {
+            f.name: {"write_only": True} for f in model.fields
+            if f.name in personal and f.write_only
+            and f.type != "phone_number" and f.type not in field_registry.GEO_TYPES
+        }
         add_fields = [f.name for f in model.fields
                       if f.name in (cfg.auth.registration.extra_fields or [])]
         ctx["signup_fields"] = add_fields
@@ -887,9 +986,7 @@ def ordering_meta(model: Model) -> list[str]:
         return list(model.api.ordering)
     if model.timestamps:
         return ["-created_at"]
-    if model.is_user_model:
-        return ["id"]
-    return []
+    return ["pk"]  # pagination needs a stable order
 
 
 # ---------------------------------------------------------------------------
@@ -916,7 +1013,7 @@ def collect_roles(cfg: Config) -> list[dict]:
     if user is not None:
         role_via_field = any(f.name == "role" and f.type == "enum" for f in user.fields)
     return [
-        {"name": n, "class_name": "Is" + "".join(p.capitalize() or "_" for p in n.split("_")),
+        {"name": n, "class_name": "Is" + _camel(n),
          "via_field": role_via_field, "field": "role"}
         for n in sorted(names)
     ]
@@ -941,6 +1038,10 @@ def apps_of(cfg: Config) -> list[str]:
     for m in cfg.models:
         if m.app not in seen:
             seen.append(m.app)
+    if cfg.background_jobs.enabled:  # an app may exist only for its tasks
+        for t in cfg.background_jobs.tasks:
+            if t.app not in seen and t.app != "core":
+                seen.append(t.app)
     seen.append("core")  # always generated (health endpoint)
     return seen
 
@@ -979,6 +1080,14 @@ def project_context(cfg: Config) -> dict:
         "uses_own": collect_own_users(cfg),
         "has_model_throttles": any(m.api.throttle for m in cfg.models),
         "db_engine": db_engine(cfg),
+        "user_has_email": bool(user_model and any(
+            f.name == "email" for f in user_model.fields)),
+        "uses_depth": any(m["serializer"]["depth"] for m in models),
+        # allauth asks for these itself; everything else needs a signup form
+        "signup_extra_fields": [
+            f for f in cfg.auth.registration.extra_fields if f not in ("email", "username")
+        ] if cfg.auth.enabled else [],
+        "queues": sorted({"celery", *(j.queue for j in cfg.background_jobs.jobs)}),
     }
 
 

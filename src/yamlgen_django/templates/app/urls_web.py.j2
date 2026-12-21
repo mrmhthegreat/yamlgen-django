@@ -13,7 +13,7 @@ urlpatterns = [
     # {{ m.name }} - {{ m.web.base_path }}
     path("{{ p }}", views_web.{{ m.name }}ListView.as_view(), name="{{ m.snake }}_list"),
     path("{{ p }}new/", views_web.{{ m.name }}CreateView.as_view(), name="{{ m.snake }}_create"),
-    path("{{ p }}<int:pk>/", views_web.{{ m.name }}DetailView.as_view(), name="{{ m.snake }}_detail"),
-    path("{{ p }}<int:pk>/edit/", views_web.{{ m.name }}UpdateView.as_view(), name="{{ m.snake }}_update"),
-    path("{{ p }}<int:pk>/delete/", views_web.{{ m.name }}DeleteView.as_view(), name="{{ m.snake }}_delete"),
+    path("{{ p }}<{{ m.web.pk_converter }}:pk>/", views_web.{{ m.name }}DetailView.as_view(), name="{{ m.snake }}_detail"),
+    path("{{ p }}<{{ m.web.pk_converter }}:pk>/edit/", views_web.{{ m.name }}UpdateView.as_view(), name="{{ m.snake }}_update"),
+    path("{{ p }}<{{ m.web.pk_converter }}:pk>/delete/", views_web.{{ m.name }}DeleteView.as_view(), name="{{ m.snake }}_delete"),
 {% endfor %}]

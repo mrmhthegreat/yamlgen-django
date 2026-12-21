@@ -14,6 +14,8 @@ Every model with ``web: {enabled: true}`` in m.yaml gets four templates:
 
 from __future__ import annotations
 
+import html
+
 # ---------------------------------------------------------------------------
 # small helpers
 # ---------------------------------------------------------------------------
@@ -42,17 +44,18 @@ def _detail_value(row: dict) -> str:
     return '{{ object.%s|default_if_none:"%s" }}' % (name, _DASH)
 
 
+def _label(row: dict) -> str:
+    """Escape verbose_name for HTML and for Django's own template tags."""
+    text = html.escape(row["label"])
+    return text.replace("{", "&#123;").replace("}", "&#125;")
+
+
 def _url(name: str, arg: str = "obj.pk") -> str:
     return "{%% url '%s' %s %%}" % (name, arg)
 
 
 def _url_plain(name: str) -> str:
     return "{%% url '%s' %%}" % name
-
-
-def _indent(text: str, spaces: str) -> str:
-    return "\n".join(spaces + line if line.strip() else line
-                     for line in text.splitlines())
 
 
 # ---------------------------------------------------------------------------
@@ -181,13 +184,13 @@ def model_templates(m: dict) -> dict[str, str]:
     detail_rows = m["web"]["detail_fields"]
     ncols = len(columns) + 2
 
-    head_cells = "".join(f"<th>{c['label']}</th>" for c in columns)
+    head_cells = "".join(f"<th>{_label(c)}</th>" for c in columns)
     body_cells = "".join(f"      <td>{_list_cell(c)}</td>\n" for c in columns)
 
     detail_lines = []
     for row in detail_rows:
         detail_lines.append(
-            "    <tr><th>%s</th><td>%s</td></tr>" % (row["label"], _detail_value(row))
+            "    <tr><th>%s</th><td>%s</td></tr>" % (_label(row), _detail_value(row))
         )
     detail_rows_html = "\n".join(detail_lines)
 
